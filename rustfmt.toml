@@ -1,0 +1,3 @@
+max_width = 135
+use_small_heuristics = "Max"
+newline_style = "Auto"
