@@ -9,6 +9,7 @@ use easyzip::human;
 use eframe::egui::{self, Key, Layout, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use egui_extras::{Column, TableBuilder};
 
+use super::drives;
 use super::extract::Outcome;
 use super::model::{Kind, Location, Row, SortBy, is_archive_name};
 use super::tabs::TITLE_H;
@@ -648,13 +649,9 @@ impl App {
                             egui::FontId::proportional(13.0),
                             p.text,
                         );
-                        let used = if total > 0 { 1.0 - free as f32 / total as f32 } else { 0.0 };
                         let bar = egui::Rect::from_min_size(pos2(x, rect.top() + 34.0), vec2(inner, 6.0));
-                        ui.painter().rect_filled(bar, 3.0, p.track);
-                        let fill = if total > 0 && (free as f64) < total as f64 * 0.1 { RED } else { p.blue };
-                        let done = egui::Rect::from_min_size(bar.min, vec2(bar.width() * used, bar.height()));
-                        ui.painter().with_clip_rect(done).rect_filled(bar, 3.0, fill);
-                        let text = tf!("{} свободно из {}", "{} free of {}", human(free), human(total));
+                        drives::paint_bar(ui.painter(), bar, free, total, p);
+                        let text = drives::space_text(free, total);
                         paint_text(ui.painter(), pos2(x, rect.top() + 56.0), inner, &text, egui::FontId::proportional(11.0), p.weak);
                         if resp.clicked() {
                             let p = self.pm();
@@ -1358,6 +1355,15 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let mut q = SYNTH.lock().unwrap();
         if let Some(batch) = q.pop_front() {
+            // Окно могло открыться под настоящей мышью: её события не должны сбить проверочный щелчок.
+            raw.events.retain(|e| {
+                use egui::Event::{MouseMoved, PointerButton, PointerGone, PointerMoved};
+                let real = matches!(e, PointerMoved(_) | PointerGone | PointerButton { .. } | MouseMoved(_));
+                if real {
+                    eprintln!("real mouse ignored: {e:?}");
+                }
+                !real
+            });
             raw.events.extend(batch);
         }
         if !q.is_empty() {
@@ -1378,6 +1384,7 @@ impl eframe::App for App {
         self.poll_tasks(&ctx);
         self.sweep_temps(&ctx);
         self.poll_update(&ctx);
+        self.sync_drives();
 
         // «Броски» в окно ловит свой приёмник (из Проводника — открыть брошенное);
         // через winit они приходят, только если свой приёмник не удалось поставить.
@@ -1443,7 +1450,7 @@ impl eframe::App for App {
         }
         egui::Panel::left("places")
             .resizable(true)
-            .default_size(230.0)
+            .default_size(248.0)
             .min_size(150.0)
             .frame(bare(6, 6, 8, 0))
             .show_separator_line(false)
@@ -1595,6 +1602,19 @@ pub(super) fn run_test_script(app: &mut App, ctx: &egui::Context) {
             let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
             let mut q = SYNTH.lock().unwrap();
             q.extend([vec![egui::Event::PointerMoved(pos)], vec![press(true)], vec![press(false)], vec![], vec![]]);
+            ctx.request_repaint();
+        }
+        // Протянуть левой кнопкой: «drag:x1,y1,x2,y2» (например, край бокового меню).
+        "drag" => {
+            let v: Vec<f32> = arg.split(',').filter_map(|v| v.parse().ok()).collect();
+            let (from, to) = (pos2(v[0], v[1]), pos2(v[2], v[3]));
+            let press = |pos, pressed| {
+                let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+                vec![egui::Event::PointerButton { pos, button, pressed, modifiers }]
+            };
+            let go = |pos| vec![egui::Event::PointerMoved(pos)];
+            let steps = [go(from), vec![], press(from, true), go(from.lerp(to, 0.5)), go(to), vec![], press(to, false), vec![]];
+            SYNTH.lock().unwrap().extend(steps);
             ctx.request_repaint();
         }
         // Клавиша: «key:ctrl+T», «key:ctrl+shift+Tab».
@@ -1785,6 +1805,10 @@ pub(super) fn run_test_script(app: &mut App, ctx: &egui::Context) {
                 eprintln!("pane{i}: {}{}", p.loc.address(), if i == app.active { " *" } else { "" });
             }
             eprintln!("loc: {}", app.p().loc.address());
+            eprintln!("list from x={}", app.panes[0].rect.left());
+            for d in &app.drives {
+                eprintln!("drive: {} | {}", d.name, drives::space_text(d.free, d.total));
+            }
             eprintln!("tabs: {} current={}", app.tabs.len(), app.tab);
             if let Some((_, t, _, _)) = &app.toast {
                 eprintln!("toast: {t}");

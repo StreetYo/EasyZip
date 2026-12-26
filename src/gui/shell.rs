@@ -12,13 +12,23 @@ pub struct Icon {
 }
 
 /// Диск в «Этом компьютере».
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Drive {
     pub root: PathBuf,
     pub name: String,
     pub kind: &'static str,
     pub total: u64,
     pub free: u64,
+}
+
+impl Drive {
+    pub fn is_network(&self) -> bool {
+        self.kind == t!("Сетевой диск", "Network drive")
+    }
+
+    pub fn is_disc(&self) -> bool {
+        self.kind == t!("Дисковод", "Disc drive")
+    }
 }
 
 #[cfg(windows)]
@@ -155,8 +165,58 @@ mod imp {
         file_info(&path, attrs, true, SHGFI_TYPENAME).map(|i| from_wide(&i.szTypeName)).unwrap_or_default()
     }
 
+    /// Выдуманные диски для проверок: файл со строками `D:\|Имя|вид|свободно|всего`.
+    #[cfg(debug_assertions)]
+    fn fake_drives() -> Option<Vec<Drive>> {
+        let text = std::fs::read_to_string(std::env::var_os("EASYZIP_TEST_DRIVES")?).unwrap_or_default();
+        let parse = |line: &str| {
+            let v: Vec<&str> = line.split('|').collect();
+            let kind = match v[2] {
+                "usb" => t!("Съёмный диск", "Removable drive"),
+                "net" => t!("Сетевой диск", "Network drive"),
+                "disc" => t!("Дисковод", "Disc drive"),
+                _ => t!("Локальный диск", "Local disk"),
+            };
+            Drive { root: v[0].into(), name: v[1].into(), kind, free: v[3].parse().unwrap(), total: v[4].parse().unwrap() }
+        };
+        Some(text.lines().map(parse).collect())
+    }
+
+    /// Какие буквы дисков заняты (по биту на букву).
+    pub fn drive_letters() -> u32 {
+        #[cfg(debug_assertions)]
+        if let Some(list) = fake_drives() {
+            return list.iter().map(|d| 1 << (d.root.as_os_str().as_encoded_bytes()[0] - b'A')).sum();
+        }
+        unsafe { GetLogicalDrives() }
+    }
+
+    /// (свободно, всего) в байтах; нули — в дисководе пусто или диск не отвечает.
+    pub fn drive_space(root: &Path) -> (u64, u64) {
+        #[cfg(debug_assertions)]
+        if let Some(list) = fake_drives() {
+            return list.iter().find(|d| d.root == root).map_or((0, 0), |d| (d.free, d.total));
+        }
+        use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+        let w = wide(root.as_os_str());
+        let (mut free, mut total, mut mode) = (0u64, 0u64, 0u32);
+        unsafe {
+            // Без этого для пустого дисковода Windows может показать окно «Вставьте диск».
+            SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut mode);
+            if GetDiskFreeSpaceExW(w.as_ptr(), &mut free, &mut total, null_mut()) == 0 {
+                (free, total) = (0, 0);
+            }
+            SetThreadErrorMode(mode, null_mut());
+        }
+        (free, total)
+    }
+
     pub fn drives() -> Vec<Drive> {
-        let mask = unsafe { GetLogicalDrives() };
+        #[cfg(debug_assertions)]
+        if let Some(list) = fake_drives() {
+            return list;
+        }
+        let mask = drive_letters();
         let mut out = Vec::new();
         for i in 0..26u32 {
             if mask & (1 << i) == 0 {
@@ -172,8 +232,7 @@ mod imp {
                 6 => t!("RAM-диск", "RAM disk"),
                 _ => continue,
             };
-            let (mut free, mut total) = (0u64, 0u64);
-            unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut free, &mut total, null_mut()) };
+            let (free, total) = drive_space(Path::new(&root));
             let name = file_info(&root, 0, false, SHGFI_DISPLAYNAME)
                 .map(|i| from_wide(&i.szDisplayName))
                 .filter(|n| !n.is_empty())

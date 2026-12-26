@@ -4,6 +4,7 @@
 mod askpass;
 mod chrome;
 mod dnd;
+mod drives;
 mod extract;
 mod http;
 mod model;
@@ -344,6 +345,7 @@ pub struct App {
     toast: Option<(Color32, String, Instant, Option<PathBuf>)>,
     quick: Vec<(&'static str, PathBuf)>,
     drives: Vec<shell::Drive>,
+    drive_watch: drives::Watch,
     free_cache: (Instant, String, u64),
     /// Временные папки: каждая удаляется, как только перестаёт быть нужна.
     temps: temps::Temps,
@@ -371,6 +373,7 @@ impl App {
         let own_frame = hwnd != 0 && chrome::install(hwnd, &cc.egui_ctx);
         let alpha = cc.wgpu_render_state.as_ref().is_some_and(|s| s.adapter.get_info().backend == eframe::wgpu::Backend::Dx12);
         theme::set_look(&cc.egui_ctx, hwnd, alpha && own_frame, theme::load_look());
+        let drives = shell::drives();
         let mut app = App {
             panes: [Pane::new(), Pane::new()],
             active: 0,
@@ -393,7 +396,8 @@ impl App {
             adding: Vec::new(),
             toast: None,
             quick: shell::known_folders(),
-            drives: shell::drives(),
+            drive_watch: drives::Watch::start(drives.clone(), &cc.egui_ctx),
+            drives,
             free_cache: (Instant::now() - Duration::from_secs(60), String::new(), 0),
             temps: temps::Temps::new(),
             close_requested: false,
@@ -485,23 +489,8 @@ impl App {
         self.pm().generation += 1;
         match self.p().loc.clone() {
             Location::Computer => {
-                self.drives = shell::drives();
-                let rows = self
-                    .drives
-                    .iter()
-                    .map(|d| Row {
-                        name: d.name.clone(),
-                        kind: Kind::Drive,
-                        path: d.root.clone(),
-                        inner: String::new(),
-                        size: Some(d.total),
-                        packed: None,
-                        modified: None,
-                        hidden: false,
-                        encrypted: false,
-                        drive: Some((d.free, d.total, d.kind)),
-                    })
-                    .collect();
+                self.reload_drives();
+                let rows = self.drives.iter().map(drives::drive_row).collect();
                 let p = self.pm();
                 p.rows = rows;
                 p.loading = false;
@@ -1272,6 +1261,10 @@ impl App {
             Location::Archive { file, .. } => file.clone(),
         };
         let root = space::volume_root(&path).unwrap_or_default();
+        // Те же цифры, что в боковом меню; сетевые папки и подключённые в папку тома — отдельно.
+        if let Some(free) = self.watched_free(&root.to_uppercase()) {
+            return Some((root.to_uppercase().trim_end_matches('\\').to_string(), free));
+        }
         if self.free_cache.0.elapsed() > Duration::from_secs(2) || self.free_cache.1 != root {
             self.free_cache = (Instant::now(), root.clone(), space::free_space(&path));
         }

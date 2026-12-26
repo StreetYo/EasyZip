@@ -66,7 +66,7 @@ Without a window (for scripts and AI agents): `EasyZip-Setup-<version>.exe /S` i
 removes. Options: `--dir FOLDER`, `--no-desktop`, `--no-start-menu`, `--no-default`, `--no-path`; the full list is
 in `/?`. Exit codes: 0: done, 1: error, 2: wrong options, 3: EasyZip is running, 4: not installed, 5: a newer version
 is installed (use `--allow-downgrade` to go back). PowerShell does not wait for programs with a window, so use
-`Start-Process .\EasyZip-Setup-0.4.0.exe -ArgumentList '/S' -Wait`.
+`Start-Process .\EasyZip-Setup-0.4.1.exe -ArgumentList '/S' -Wait`.
 
 ## The file manager
 
@@ -76,7 +76,8 @@ It works like File Explorer and 7-Zip File Manager at once:
   Ctrl+Tab switches. A folder or an archive can be opened in a new tab from the right-click menu. Each tab has its own
   panes, history and open archive; extraction goes on even if you switch to another tab.
 - “This PC” shows the drives and how full they are. On the left there is a tree with quick access (Desktop, Downloads…)
-  and drives. There is an address bar, back/forward/up, icons and file types from Windows, sorting by columns, and
+  and drives. Each drive shows its free space and a bar of how full it is (red when less than 10% is left); the numbers
+  update on their own. There is an address bar, back/forward/up, icons and file types from Windows, sorting by columns, and
   hidden files if you want them.
 - A double click opens a file with its Windows program and an archive as a folder. Inside an archive you can walk
   through folders, open files (they are extracted to a temporary folder, as in 7-Zip, and deleted when no longer

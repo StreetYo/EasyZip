@@ -7,11 +7,16 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::{self, Color32, FontId, Rect, Sense, pos2, vec2};
 
+use easyzip::util::human;
+
 use super::App;
+use super::drives;
 use super::model::{Kind, Location, natural_cmp, read_folder};
 use super::theme::{self, ic, paint_icon, paint_text, pal};
 
 const TREE_ROW: f32 = 28.0;
+/// Где у диска начинаются имя и полоска: отступ ветки, стрелка и значок.
+const DRIVE_TEXT: f32 = 4.0 + 15.0 + 46.0;
 
 type Children = Vec<(String, PathBuf)>;
 
@@ -67,6 +72,8 @@ struct Node {
     path: Option<PathBuf>,
     glyph: &'static str,
     color: Color32,
+    /// Для диска — свободно и всего, байт.
+    space: Option<(u64, u64)>,
 }
 
 impl App {
@@ -82,7 +89,11 @@ impl App {
                 (t!("Музыка", "Music"), ic::MUSIC, p.orange),
             ];
             let (_, glyph, color) = known.into_iter().find(|k| k.0 == *name).unwrap_or(("", ic::FOLDER, p.yellow));
-            self.push_node(&mut out, Node { root, depth: 0, name: name.to_string(), path: Some(path.clone()), glyph, color }, p);
+            self.push_node(
+                &mut out,
+                Node { root, depth: 0, name: name.to_string(), path: Some(path.clone()), glyph, color, space: None },
+                p,
+            );
         }
         let computer = self.quick.len();
         out.push(Node {
@@ -92,6 +103,7 @@ impl App {
             path: None,
             glyph: ic::COMPUTER,
             color: p.blue,
+            space: None,
         });
         if self.tree.computer_open {
             for (i, d) in self.drives.iter().enumerate() {
@@ -101,7 +113,10 @@ impl App {
                     (t!("Дисковод", "Disc drive"), ic::DISC, p.rose),
                 ];
                 let (_, glyph, color) = special.into_iter().find(|k| k.0 == d.kind).unwrap_or(("", ic::DRIVE, p.sky));
-                let node = Node { root: computer + 1 + i, depth: 1, name: d.name.clone(), path: Some(d.root.clone()), glyph, color };
+                // Пустой дисковод и диск, который не отвечает, — без полоски.
+                let space = (d.total > 0).then_some((d.free, d.total));
+                let node =
+                    Node { root: computer + 1 + i, depth: 1, name: d.name.clone(), path: Some(d.root.clone()), glyph, color, space };
                 self.push_node(&mut out, node, p);
             }
         }
@@ -116,7 +131,15 @@ impl App {
             return;
         }
         for (name, child) in self.tree.children.get(&path).into_iter().flatten() {
-            let n = Node { root, depth: depth + 1, name: name.clone(), path: Some(child.clone()), glyph: ic::FOLDER, color: p.yellow };
+            let n = Node {
+                root,
+                depth: depth + 1,
+                name: name.clone(),
+                path: Some(child.clone()),
+                glyph: ic::FOLDER,
+                color: p.yellow,
+                space: None,
+            };
             self.push_node(out, n, p);
         }
     }
@@ -139,20 +162,30 @@ impl App {
         let (mut go, mut toggle) = (None, None);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, TREE_ROW, nodes.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            // Сколько места справа занимает «28,03 ГБ»: у всех дисков одинаково. В узком меню остаётся одна полоска.
+            let small = FontId::proportional(11.0);
+            let painter = ui.painter().clone();
+            let width = |free: u64| painter.layout_no_wrap(human(free), small.clone(), p.weak).size().x;
+            let widest = nodes.iter().filter_map(|n| n.space).map(|(free, _)| width(free)).fold(0.0, f32::max);
+            let with_free = ui.available_width() - DRIVE_TEXT - widest > 75.0;
             for n in &nodes[range] {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), TREE_ROW), Sense::click());
                 let active = match &n.path {
                     Some(path) => matches!(&here, Location::Folder(f) if f == path),
                     None => here == Location::Computer,
                 };
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::TreeItem, true, active, &n.name));
+                let space = n.space.map(|(free, total)| drives::space_text(free, total));
+                let label = space.as_ref().map_or(n.name.clone(), |s| format!("{}, {s}", n.name));
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::TreeItem, true, active, &label));
                 let back = rect.shrink2(vec2(0.0, 1.0));
                 if active {
                     ui.painter().rect_filled(back, 6.0, p.select);
                 } else if resp.hovered() {
                     ui.painter().rect_filled(back, 6.0, p.hover);
                 }
-                let (x, y) = (rect.left() + 4.0 + n.depth as f32 * 15.0, rect.center().y);
+                // У диска содержимое чуть выше середины: под ним ещё полоска заполненности.
+                let lift = if n.space.is_some() { 2.0 } else { 0.0 };
+                let (x, y) = (rect.left() + 4.0 + n.depth as f32 * 15.0, rect.center().y - lift);
                 let open = match &n.path {
                     Some(path) => self.tree.open.contains(&(n.root, path.clone())),
                     None => self.tree.computer_open,
@@ -162,17 +195,35 @@ impl App {
                 let arrow = Rect::from_min_max(pos2(x, rect.top()), pos2(x + 20.0, rect.bottom()));
                 let on_arrow = !empty && resp.interact_pointer_pos().is_some_and(|m| arrow.contains(m));
                 if !empty {
-                    paint_icon(ui.painter(), arrow.center(), if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 8.0, p.weak);
+                    paint_icon(
+                        ui.painter(),
+                        pos2(arrow.center().x, y),
+                        if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT },
+                        8.0,
+                        p.weak,
+                    );
                 }
                 paint_icon(ui.painter(), pos2(x + 30.0, y), n.glyph, 15.0, n.color);
-                paint_text(ui.painter(), pos2(x + 46.0, y), rect.right() - x - 52.0, &n.name, FontId::proportional(13.0), p.text);
+                let mut room = rect.right() - x - 52.0;
+                // Диск: справа — сколько свободно, под именем в той же строке — тонкая полоска заполненности.
+                if let Some((free, total)) = n.space {
+                    let bar = Rect::from_min_max(pos2(x + 46.0, y + 11.5), pos2(rect.right() - 8.0, y + 14.0));
+                    drives::paint_bar(ui.painter(), bar, free, total, p);
+                    if with_free {
+                        let at = pos2(bar.right(), y);
+                        ui.painter().text(at, egui::Align2::RIGHT_CENTER, human(free), small.clone(), p.weak);
+                        room = bar.width() - width(free) - 6.0;
+                    }
+                }
+                paint_text(ui.painter(), pos2(x + 46.0, y), room, &n.name, FontId::proportional(13.0), p.text);
                 if (resp.clicked() && on_arrow) || (resp.double_clicked() && !empty) {
                     toggle = Some((n.root, n.path.clone()));
                 } else if resp.clicked() {
                     go = Some(n.path.clone().map_or(Location::Computer, Location::Folder));
                 }
                 if let Some(path) = &n.path {
-                    resp.on_hover_text(path.display().to_string());
+                    let path = path.display().to_string();
+                    resp.on_hover_text(space.map_or(path.clone(), |s| format!("{path}\n{s}")));
                 }
             }
         });

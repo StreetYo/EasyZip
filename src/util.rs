@@ -21,8 +21,9 @@ const COPY_BUF: usize = 1 << 20;
 
 pub fn human(n: u64) -> String {
     let n = n as f64;
-    for (unit, size) in [(t!("ГБ", "GB"), (1u64 << 30) as f64), (t!("МБ", "MB"), (1u64 << 20) as f64), (t!("КБ", "KB"), 1024.0)]
-    {
+    let units = [t!("ТБ", "TB"), t!("ГБ", "GB"), t!("МБ", "MB"), t!("КБ", "KB")];
+    for (unit, power) in units.into_iter().zip([4, 3, 2, 1]) {
+        let size = 1024f64.powi(power);
         if n >= size {
             let s = format!("{:.2} {unit}", n / size);
             return if crate::lang::is_ru() { s.replace('.', ",") } else { s };
