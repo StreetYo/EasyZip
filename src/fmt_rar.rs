@@ -603,6 +603,13 @@ pub fn analyze(path: &Path, settings: &Settings, _ctx: &Ctx) -> Result<Box<dyn J
         ),
         dest: dest.clone(),
         strip_root,
+        add_blocked: Some(
+            t!(
+                "в RAR добавлять нельзя: этот формат закрыт, его создаёт только WinRAR",
+                "files cannot be added to RAR: the format is closed, only WinRAR creates it"
+            )
+            .into(),
+        ),
         parts_size: vols.iter().map(|v| fs::metadata(v).map(|m| m.len()).unwrap_or(0)).sum(),
         notes,
         ..Default::default()

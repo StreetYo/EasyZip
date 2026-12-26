@@ -435,7 +435,11 @@ impl App {
         if !self.tasks.is_empty() || self.dialog.as_ref().is_some_and(|d| d.running()) {
             return Some(t!("закончится текущая операция", "the current operation finishes"));
         }
-        let asking = self.dialog.is_some() || self.password.is_some() || self.confirm_delete.is_some();
+        let asking = self.dialog.is_some()
+            || self.password.is_some()
+            || self.confirm_delete.is_some()
+            || self.pack.is_some()
+            || !self.exists.is_empty();
         if asking || self.panes.iter().any(|p| p.rename.is_some()) {
             return Some(t!("вы закончите начатое в этом окне", "you finish what is open in this window"));
         }

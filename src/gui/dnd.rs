@@ -973,6 +973,8 @@ pub struct DropShared {
     pub dual: bool,
     pub pane_rects: [egui::Rect; 2],
     pub pane_folder: [bool; 2],
+    /// В панели открыт архив: в него можно добавлять.
+    pub pane_archive: [bool; 2],
     /// Наше собственное перетаскивание: (панель-источник, из архива ли).
     pub internal: Option<(usize, bool)>,
     pub events: Vec<DropEvent>,
@@ -987,6 +989,7 @@ impl Default for DropShared {
             dual: false,
             pane_rects: [egui::Rect::NOTHING; 2],
             pane_folder: [false; 2],
+            pane_archive: [false; 2],
             internal: None,
             events: Vec::new(),
             repaint: None,
@@ -1014,6 +1017,8 @@ impl DropShared {
                     // Между панелями — перемещение (Ctrl — копирование); из архива — только извлечение.
                     if from_archive || keys.0 & MK_CONTROL.0 != 0 { DROPEFFECT_COPY } else { DROPEFFECT_MOVE }
                 }
+                // В архив файлы добавляются, исходные остаются.
+                Some(t) if self.dual && t != source && self.pane_archive[t] && !from_archive => DROPEFFECT_COPY,
                 _ => DROPEFFECT_NONE,
             },
             None if has_files && pane.is_some() => DROPEFFECT_COPY,

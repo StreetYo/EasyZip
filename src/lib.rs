@@ -22,6 +22,8 @@ pub mod state;
 pub mod util;
 pub mod view;
 
+pub mod add;
+
 mod fmt_7z;
 mod fmt_rar;
 mod fmt_tar;
@@ -144,6 +146,8 @@ pub struct Analysis {
     pub notes: Vec<String>,
     /// Блокирующие проблемы (неподдерживаемые записи и т.п.).
     pub problems: Vec<String>,
+    /// Почему в архив нельзя добавлять файлы (`None` — можно).
+    pub add_blocked: Option<String>,
 }
 
 impl Analysis {
@@ -166,11 +170,27 @@ pub enum EzError {
     Cancelled,
     NeedPassword,
     WrongPassword,
+    /// Такие файлы в архиве уже есть (при добавлении).
+    Exists(Vec<String>),
+    NoSpace {
+        need: u64,
+        free: u64,
+    },
 }
 
 impl fmt::Display for EzError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            EzError::Exists(names) => {
+                return f.write_str(&tf!("в архиве уже есть: {}", "already in the archive: {}", names.join(", ")));
+            }
+            EzError::NoSpace { need, free } => {
+                let (need, free) = (human(*need), human(*free));
+                return f.write_str(&tf!(
+                    "не хватает места на диске: нужно ~{need}, свободно {free}",
+                    "not enough disk space: ~{need} needed, {free} free"
+                ));
+            }
             EzError::Cancelled => t!("остановлено", "stopped"),
             EzError::NeedPassword => {
                 t!("архив защищён паролем — введите пароль", "the archive is password-protected: enter the password")
@@ -464,6 +484,7 @@ pub fn analyze(path: &Path, settings: &Settings, ctx: &Ctx) -> Result<Box<dyn Jo
         bail!(tf!("файл не найден: {}", "file not found: {}", path.display()));
     }
     ctx.progress.set_stage(t!("Чтение архива…", "Reading the archive…"));
+    add::recover(&path)?;
     // Если распаковка уже начата, начало архива могло измениться — определяем формат
     // по файлу состояния.
     if let Ok(Some(st)) = state::read(&state::state_path(&path)) {
@@ -542,6 +563,12 @@ pub(crate) fn finish_analysis(a: &mut Analysis, plan: Plan) {
     if !a.problems.is_empty() {
         a.recommended = None;
     }
+}
+
+/// Почему нельзя добавлять в архив, распаковка которого на месте уже начата.
+pub(crate) fn half_unpacked(resumed: bool) -> Option<String> {
+    let why = t!("распаковка на месте уже начата", "in-place unpacking was already started");
+    resumed.then(|| why.into())
 }
 
 /// Удаляет израсходованные тома архива и файл состояния после успешной распаковки.

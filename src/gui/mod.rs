@@ -7,6 +7,7 @@ mod dnd;
 mod extract;
 mod http;
 mod model;
+mod pack;
 mod settings;
 mod shell;
 mod tabs;
@@ -149,6 +150,7 @@ enum TaskResult {
     ArchiveOpened { file: PathBuf, inner: String, password: Option<String>, result: anyhow::Result<Box<dyn Job>> },
     Extracted { job: Box<dyn Job>, sel: Selection, dest: PathBuf, then: Then, result: anyhow::Result<Vec<PathBuf>> },
     FileOp { what: String, result: Result<(), String>, select: Option<String> },
+    Added(Box<pack::Added>),
 }
 
 struct Task {
@@ -168,6 +170,7 @@ struct Task {
 enum Retry {
     Open { file: PathBuf, inner: String },
     Extract { sel: Selection, dest: PathBuf, then: Then },
+    Add(pack::AddRequest),
 }
 
 struct PasswordPrompt {
@@ -332,6 +335,12 @@ pub struct App {
     password: Option<PasswordPrompt>,
     /// Подтверждение удаления: (панель, что удалить, навсегда ли — мимо корзины).
     confirm_delete: Option<(usize, Vec<PathBuf>, bool)>,
+    /// Окно «Добавить в архив».
+    pack: Option<pack::PackDialog>,
+    /// Что делать с файлами, которые в архиве уже есть (вопросы по очереди).
+    exists: Vec<pack::ExistsPrompt>,
+    /// Архивы, в которые сейчас добавляются файлы.
+    adding: Vec<PathBuf>,
     toast: Option<(Color32, String, Instant, Option<PathBuf>)>,
     quick: Vec<(&'static str, PathBuf)>,
     drives: Vec<shell::Drive>,
@@ -379,6 +388,9 @@ impl App {
             dialog: None,
             password: None,
             confirm_delete: None,
+            pack: None,
+            exists: Vec::new(),
+            adding: Vec::new(),
             toast: None,
             quick: shell::known_folders(),
             drives: shell::drives(),
@@ -774,6 +786,7 @@ impl App {
         let Some(p) = self.password.take() else { return };
         match p.retry {
             Retry::Extract { dest, .. } => self.temps.release(&dest),
+            Retry::Add(_) => {}
             Retry::Open { file, .. } => {
                 // Вкладка ждала именно этот архив — показать папку, где он лежит, а не вечную загрузку.
                 let near = file.parent().filter(|_| !self.temps.contains(&file)).map(Path::to_path_buf);
@@ -827,12 +840,12 @@ impl App {
             Err(_) => false,
         });
         for (tab, pane, r) in done {
-            let asking = self.password.is_some();
-            let files_changed = matches!(r, TaskResult::FileOp { .. } | TaskResult::Extracted { .. });
+            let asking = self.password.is_some() || !self.exists.is_empty();
+            let files_changed = matches!(r, TaskResult::FileOp { .. } | TaskResult::Extracted { .. } | TaskResult::Added(_));
             // Если вкладку уже закрыли, результат (открытый архив или список папки) не нужен.
             self.in_tab(tab, |app| app.in_pane(pane, |app| app.on_task(r, ctx)));
             if tab != self.tab_id() {
-                if !asking && self.password.is_some() {
+                if !asking && (self.password.is_some() || !self.exists.is_empty()) {
                     self.show_tab_id(tab, ctx);
                 } else if files_changed {
                     self.refresh_folders(None, ctx);
@@ -1002,6 +1015,7 @@ impl App {
                 }
                 self.refresh_folders(select, ctx);
             }
+            TaskResult::Added(done) => self.on_added(*done, ctx),
         }
     }
 
@@ -1054,11 +1068,22 @@ impl App {
             return;
         }
         let other = 1 - self.active;
+        if let (Location::Folder(_), Location::Archive { .. }) = (&self.p().loc, &self.panes[other].loc) {
+            if mv {
+                let text = t!(
+                    "В архив файлы только добавляются (F5), исходные остаются на месте",
+                    "Files are only added to an archive (F5), the originals stay where they are"
+                );
+                return self.toast(AMBER, text, None);
+            }
+            let paths = self.p().selected_paths();
+            return self.in_pane(other, |app| app.add_here(paths, ctx));
+        }
         let Some(dest) = self.panes[other].folder() else {
             self.toast(
                 AMBER,
                 t!(
-                    "Откройте папку во второй панели — туда будет копирование",
+                    "Откройте во второй панели папку — туда будет копирование",
                     "Open a folder in the other pane: files will be copied there"
                 ),
                 None,
@@ -1110,6 +1135,10 @@ impl App {
             self.toast(AMBER, t!("Выделите архив", "Select an archive"), None);
             return;
         };
+        if self.adding.contains(&file) {
+            self.toast(AMBER, t!("В этот архив сейчас добавляются файлы", "Files are being added to this archive right now"), None);
+            return;
+        }
         let (job, pw) = match self.pm().session.as_mut() {
             Some(s) if s.file == file => (s.job.take(), s.password.clone()),
             _ => (None, None),
@@ -1414,6 +1443,7 @@ impl App {
         s.dual = self.dual;
         s.pane_rects = [self.panes[0].rect, self.panes[1].rect];
         s.pane_folder = [self.panes[0].folder().is_some(), self.panes[1].folder().is_some()];
+        s.pane_archive = [0, 1].map(|i| matches!(self.panes[i].loc, Location::Archive { .. }));
         if s.repaint.is_none() {
             s.repaint = Some(ctx.clone());
         }
@@ -1439,7 +1469,7 @@ impl App {
             match e {
                 dnd::DropEvent::External { paths, pane } => {
                     self.active = pane;
-                    self.open_path(paths.into_iter().next(), ctx);
+                    self.drop_external(paths, ctx);
                 }
                 dnd::DropEvent::Internal { source, target, copy } => self.drop_between(source, target, copy, ctx),
             }
@@ -1447,20 +1477,18 @@ impl App {
     }
 
     /// Перетаскивание из панели в соседнюю: перемещение (с Ctrl — копирование);
-    /// из архива — извлечение прямо в папку соседней панели.
+    /// из архива — извлечение прямо в папку соседней панели, в архив — добавление.
     fn drop_between(&mut self, source: usize, target: usize, copy: bool, ctx: &egui::Context) {
         if source == target || !self.dual {
             return;
         }
+        if let (Location::Folder(_), Location::Archive { .. }) = (&self.panes[source].loc, &self.panes[target].loc) {
+            let paths = self.panes[source].selected_paths();
+            self.active = target;
+            return self.add_here(paths, ctx);
+        }
         let Some(dest) = self.panes[target].folder() else {
-            self.toast(
-                AMBER,
-                t!(
-                    "Бросать можно в папку, а не в архив или «Этот компьютер»",
-                    "You can drop into a folder, not into an archive or “This PC”"
-                ),
-                None,
-            );
+            self.toast(AMBER, t!("Сюда бросать нельзя: откройте папку", "You cannot drop here: open a folder"), None);
             return;
         };
         match self.panes[source].loc.clone() {
@@ -1494,7 +1522,7 @@ impl App {
     /// Запасной путь, если свой приёмник не встал: «бросок» через winit — открыть брошенное.
     fn on_drop(&mut self, files: Vec<PathBuf>, ctx: &egui::Context) {
         self.active = self.pane_under_cursor(ctx).unwrap_or(self.active);
-        self.open_path(files.into_iter().next(), ctx);
+        self.drop_external(files, ctx);
     }
 
     fn pane_under_cursor(&self, ctx: &egui::Context) -> Option<usize> {

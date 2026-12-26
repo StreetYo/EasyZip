@@ -203,6 +203,7 @@ pub fn analyze_tar(path: &Path, settings: &Settings, ctx: &Ctx) -> Result<Box<dy
         dest: dest.clone(),
         strip_root,
         parts_size: cur_size,
+        add_blocked: crate::half_unpacked(resumed),
         ..Default::default()
     };
     let mut units = Vec::new();
@@ -483,7 +484,7 @@ impl Job for TarJob {
 // Сжатые потоки
 // ------------------------------------------------------------------------------------------
 
-fn decoder<'a, R: BufRead + 'a>(codec: Codec, r: R) -> Result<Box<dyn Read + 'a>> {
+pub(crate) fn decoder<'a, R: BufRead + 'a>(codec: Codec, r: R) -> Result<Box<dyn Read + 'a>> {
     Ok(match codec {
         Codec::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(r)),
         Codec::Bzip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(r)),
@@ -613,6 +614,11 @@ pub fn analyze_stream(path: &Path, codec: Codec, settings: &Settings, ctx: &Ctx)
         a.strip_root = strip_root;
     } else {
         a.format = tf!("{} (один файл)", "{} (single file)", codec.name());
+        let why = t!(
+            "внутри один сжатый файл, а не архив: добавить к нему другие нельзя",
+            "it is a single compressed file, not an archive: nothing can be added to it"
+        );
+        a.add_blocked = Some(why.into());
         let n = io::copy(&mut stream, &mut io::sink()).context(t!("архив повреждён", "the archive is damaged"))?;
         a.files = 1;
         a.unpacked = n;

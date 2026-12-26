@@ -25,7 +25,8 @@ pub fn state_path(first_part: &Path) -> PathBuf {
 pub fn read(path: &Path) -> Result<Option<State>> {
     let data = match fs::read(path) {
         Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Файла нет — или быть не может: имя архива и так предельной длины.
+        Err(_) if !path.exists() => return Ok(None),
         Err(e) => return Err(e).with_context(|| tf!("не удалось прочитать {}", "could not read {}", path.display())),
     };
     let Some(nl) = data.iter().position(|&b| b == b'\n') else {

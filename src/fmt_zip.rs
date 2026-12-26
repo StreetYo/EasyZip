@@ -162,6 +162,7 @@ pub fn analyze(path: &Path, settings: &Settings, _ctx: &Ctx) -> Result<Box<dyn J
         dest: dest.clone(),
         strip_root,
         parts_size: cur_size,
+        add_blocked: crate::half_unpacked(resumed),
         problems,
         ..Default::default()
     };

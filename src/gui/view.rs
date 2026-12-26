@@ -36,6 +36,11 @@ enum Action {
     Reveal,
     CopyPath,
     NewFolder,
+    /// Добавить выделенное в архив (окно).
+    Pack,
+    /// Добавить файлы или папку в открытый архив.
+    AddFiles,
+    AddFolder,
 }
 
 fn folder_row(name: &str, path: PathBuf) -> Row {
@@ -88,6 +93,8 @@ impl App {
             Action::Paste => {
                 if let Some(dir) = self.p().folder() {
                     self.paste_into(dir, ctx);
+                } else if let (Location::Archive { .. }, Some((files, _))) = (&self.p().loc, shell::clipboard_get()) {
+                    self.add_here(files, ctx);
                 }
             }
             Action::Rename => self.start_rename(),
@@ -126,6 +133,9 @@ impl App {
                 ctx.copy_text(text.join("\r\n"));
             }
             Action::NewFolder => self.new_folder(ctx),
+            Action::Pack => self.open_pack_dialog(),
+            Action::AddFiles => self.pick_and_add(false, ctx),
+            Action::AddFolder => self.pick_and_add(true, ctx),
         }
     }
 
@@ -159,7 +169,8 @@ impl App {
     // ----------------------------------------------------------------------------- клавиатура
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        if self.p().rename.is_some() || self.dialog.is_some() || self.password.is_some() || self.confirm_delete.is_some() {
+        let asking = self.password.is_some() || self.confirm_delete.is_some() || self.pack.is_some() || !self.exists.is_empty();
+        if self.p().rename.is_some() || self.dialog.is_some() || asking {
             return;
         }
         let (mods, tab, f9) = ctx.input(|i| (i.modifiers, i.key_pressed(Key::Tab), i.key_pressed(Key::F9)));
@@ -388,6 +399,7 @@ impl App {
         let in_archive = matches!(self.p().loc, Location::Archive { .. });
         let sel = self.p().selection();
         let can_extract = in_archive || sel.len() == 1 && sel[0].kind == Kind::File && sel[0].is_archive();
+        let can_pack = sel.iter().any(|r| matches!(r.kind, Kind::File | Kind::Folder));
         let size: u64 = sel.iter().filter(|r| !matches!(r.kind, Kind::Folder | Kind::Drive)).filter_map(|r| r.size).sum();
         let mut info = if sel.is_empty() {
             tf!("Элементов: {}", "Items: {}", self.p().rows.len())
@@ -433,6 +445,34 @@ impl App {
                 .clicked()
             {
                 self.act(Action::ExtractDialog, ctx);
+            }
+            if in_archive {
+                let blocked = self.cannot_add(self.active);
+                let tip = blocked.as_deref().unwrap_or(t!(
+                    "Добавить файлы или папку в открытый архив. Можно и перетащить их сюда из Проводника",
+                    "Add files or a folder to the open archive. You can also drag them here from File Explorer"
+                ));
+                let b = button(ui, Btn::Plain, blocked.is_none(), t!("Добавить", "Add")).on_hover_text(tip);
+                egui::Popup::menu(&b).gap(4.0).show(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    if menu_item(ui, true, ic::ADD, t!("Файлы…", "Files…"), "") {
+                        ui.close();
+                        self.act(Action::AddFiles, ctx);
+                    }
+                    if menu_item(ui, true, ic::NEW_FOLDER, t!("Папку…", "Folder…"), "") {
+                        ui.close();
+                        self.act(Action::AddFolder, ctx);
+                    }
+                });
+            } else {
+                let tip = if can_pack {
+                    t!("Добавить выделенное в архив: новый или уже готовый", "Add the selection to an archive, new or existing")
+                } else {
+                    t!("Выделите файлы или папки", "Select files or folders")
+                };
+                if button(ui, Btn::Plain, can_pack, t!("В архив", "Add to archive")).on_hover_text(tip).clicked() {
+                    self.act(Action::Pack, ctx);
+                }
             }
             ui.add_space(4.0);
             ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
@@ -690,6 +730,7 @@ impl App {
         let pane_index = self.active;
         let dual = self.dual;
         let other_folder = dual && self.panes[1 - pane_index].folder().is_some();
+        let other_archive = dual && matches!(self.panes[1 - pane_index].loc, Location::Archive { .. });
         let paste_ok = shell::clipboard_has_files();
         // Пустое место списка: строки таблицы рисуются поверх и перехватывают свои щелчки.
         let bg = ui.interact(ui.available_rect_before_wrap(), ui.scope_id().with(("list-bg", pane_index)), Sense::click());
@@ -936,14 +977,19 @@ impl App {
                                         item(ui, true, ic::ARCHIVE, t!("Открыть как архив", "Open as archive"), "", Action::Browse);
                                     }
                                 }
-                                menu_line(ui);
                                 let fs = matches!(r.kind, Kind::File | Kind::Folder);
+                                item(ui, fs, ic::ADD, t!("Добавить в архив…", "Add to archive…"), "", Action::Pack);
+                                menu_line(ui);
                                 if dual {
                                     item(
                                         ui,
-                                        fs && other_folder,
+                                        fs && (other_folder || other_archive),
                                         ic::TO_PANE,
-                                        t!("Копировать в соседнюю панель", "Copy to the other pane"),
+                                        if other_archive {
+                                            t!("Добавить в архив соседней панели", "Add to the archive in the other pane")
+                                        } else {
+                                            t!("Копировать в соседнюю панель", "Copy to the other pane")
+                                        },
                                         "F5",
                                         Action::CopyToOther,
                                     );
@@ -1047,6 +1093,7 @@ impl App {
         let loc = self.p().loc.clone();
         let other_folder = self.dual && self.panes[1 - self.active].folder().is_some();
         let dual = self.dual;
+        let can_add = self.cannot_add(self.active).is_none();
         let mut action = None;
         bg.context_menu(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -1064,6 +1111,11 @@ impl App {
                     item(ui, true, ic::PROPERTIES, t!("Свойства папки", "Folder properties"), "", Action::Properties);
                 }
                 Location::Archive { .. } => {
+                    item(ui, can_add, ic::ADD, t!("Добавить файлы…", "Add files…"), "", Action::AddFiles);
+                    item(ui, can_add, ic::NEW_FOLDER, t!("Добавить папку…", "Add folder…"), "", Action::AddFolder);
+                    let paste = can_add && shell::clipboard_has_files();
+                    item(ui, paste, ic::PASTE, t!("Вставить", "Paste"), "Ctrl+V", Action::Paste);
+                    menu_line(ui);
                     if dual {
                         item(
                             ui,
@@ -1158,6 +1210,8 @@ impl App {
                 }
             }
         }
+
+        self.ui_pack_dialogs(ctx);
 
         let mut submit = None;
         let mut cancel = false;
@@ -1267,6 +1321,10 @@ impl App {
                 }
                 app.extract(sel, dest, then, ctx);
             }
+            Retry::Add(mut req) => {
+                req.opts.password = Some(pw);
+                app.start_add(req, ctx);
+            }
         };
         self.in_tab(tab, |app| app.in_pane(pane, submit));
     }
@@ -1337,8 +1395,15 @@ impl eframe::App for App {
             self.title = title;
         }
 
-        // Закрытие окна во время распаковки: сначала аккуратно останавливаемся.
+        // Закрытие окна во время распаковки или добавления: сначала аккуратно останавливаемся.
         if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.adding.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_requested = true;
+                for t in self.tasks.iter().filter(|t| t.cancellable) {
+                    t.ctx.cancel.store(true, Ordering::Relaxed);
+                }
+            }
             if let Some(d) = &mut self.dialog {
                 if d.running() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1724,7 +1789,39 @@ pub(super) fn run_test_script(app: &mut App, ctx: &egui::Context) {
             if let Some((_, t, _, _)) = &app.toast {
                 eprintln!("toast: {t}");
             }
+            for e in &app.exists {
+                eprintln!("exists: {}", e.names.join(", "));
+            }
+            if let Some(d) = &app.pack {
+                eprintln!("pack: {} problem={:?}", d.target().display(), d.problem());
+            }
+            let blocked = app.cannot_add(app.active);
+            eprintln!("can add: {}", blocked.as_deref().unwrap_or("yes"));
         }
+        // Добавление в открытый архив (пути через «|») и «бросок» файлов из Проводника.
+        "add_here" => app.add_here(arg.split('|').map(PathBuf::from).collect(), ctx),
+        "drop_files" => app.drop_external(arg.split('|').map(PathBuf::from).collect(), ctx),
+        "exists" => {
+            use easyzip::add::Existing;
+            let answer = match arg {
+                "replace" => Existing::Replace,
+                "skip" => Existing::Skip,
+                _ => Existing::Ask,
+            };
+            app.answer_exists(answer, ctx);
+        }
+        // Окно «Добавить в архив»; «pack_set:имя|номер формата|пароль», затем «pack_ok».
+        "pack" => app.act(Action::Pack, ctx),
+        "pack_set" => {
+            let v: Vec<&str> = arg.split('|').collect();
+            if let Some(d) = &mut app.pack {
+                d.name = v[0].into();
+                d.format = v[1].parse().unwrap();
+                d.password = v[2].into();
+            }
+        }
+        "pack_ok" => app.submit_pack(ctx),
+        "stop_tasks" => app.tasks.iter().for_each(|t| t.ctx.cancel.store(true, Ordering::Relaxed)),
         // Щёлкнуть по кнопке обновления; напечатать, что с обновлением; проверить из меню.
         "update_click" => {
             let pos = app.updater.button.center();

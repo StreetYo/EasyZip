@@ -46,8 +46,8 @@ fn template() -> &'static str {
 
 fn about() -> &'static str {
     t!(
-        "Распаковка архивов без лишнего места на диске: ZIP, 7z, RAR, TAR, gz/bz2/xz/zst",
-        "Unpack archives without extra disk space: ZIP, 7z, RAR, TAR, gz/bz2/xz/zst"
+        "Архивы без лишнего места на диске: распаковать ZIP, 7z, RAR, TAR, gz/bz2/xz/zst, создать ZIP, 7z, TAR",
+        "Archives without extra disk space: unpack ZIP, 7z, RAR, TAR, gz/bz2/xz/zst, create ZIP, 7z, TAR"
     )
 }
 
@@ -91,6 +91,7 @@ fn after_long_help() -> &'static str {
   easyzip-cli list АРХИВ                    что внутри
   easyzip-cli unpack АРХИВ                  распаковать целиком (архив остаётся, если хватает места)
   easyzip-cli extract АРХИВ ПУТЬ… -o ПАПКА  достать только нужное, архив не меняется
+  easyzip-cli add АРХИВ ФАЙЛ…               добавить файлы в архив или создать новый
 
 Для скриптов и ИИ-агентов:
   - Если ввод не с клавиатуры (stdin — не терминал), программа ничего не спрашивает: вместо вопроса
@@ -110,7 +111,7 @@ fn after_long_help() -> &'static str {
   3    не хватает места на диске (ничего не изменено)
   4    нужен пароль или он неверный
   5    нужно подтверждение (-y), а спросить некого, или подтверждение не дано
-  6    в папке назначения уже есть такие файлы: --overwrite или другая папка -o
+  6    такие файлы уже есть: --overwrite или другая папка -o (для add — ещё --skip-existing)
   130  остановлено (Ctrl+C); распаковку на месте можно продолжить той же командой
 
 Старая форма без команды тоже работает: easyzip-cli АРХИВ [параметры unpack],
@@ -123,6 +124,7 @@ Usual workflow:
   easyzip-cli list ARCHIVE                      what is inside
   easyzip-cli unpack ARCHIVE                    unpack everything (the archive is kept if space allows)
   easyzip-cli extract ARCHIVE PATH… -o FOLDER   get only what you need, the archive is not changed
+  easyzip-cli add ARCHIVE FILE…                 add files to an archive or create a new one
 
 For scripts and AI agents:
   - If the input is not a keyboard (stdin is not a terminal), the program asks nothing: instead of
@@ -143,7 +145,7 @@ Exit codes:
   3    not enough disk space (nothing was changed)
   4    a password is needed or is wrong
   5    confirmation is needed (-y) but there is nobody to ask, or it was not given
-  6    the destination folder already has these files: --overwrite or another -o folder
+  6    these files already exist: --overwrite or another -o folder (for add, also --skip-existing)
   130  stopped (Ctrl+C); in-place unpacking can be continued with the same command
 
 The old form without a command also works: easyzip-cli ARCHIVE [unpack options],
@@ -176,11 +178,11 @@ fn password_help() -> &'static str {
     t!(
         "\
 Пароль от архива. Чтобы не писать его в командной строке, можно задать переменную окружения
-EASYZIP_PASSWORD. Если пароль нужен, а не указан: в терминале list, extract и unpack спросят его
+EASYZIP_PASSWORD. Если пароль нужен, а не указан: в терминале list, extract, unpack и add спросят его
 (ввод не отображается), без терминала — завершатся с кодом 4.",
         "\
 Archive password. To keep it out of the command line, set the EASYZIP_PASSWORD environment
-variable. If a password is needed but not given, list, extract and unpack ask for it in a terminal
+variable. If a password is needed but not given, list, extract, unpack and add ask for it in a terminal
 (the input is not shown); without a terminal they exit with code 4."
     )
 }
@@ -400,11 +402,62 @@ can be continued with the same command); 1 — another error."),
     )]
     Unpack(UnpackArgs),
 
+    // Добавить файлы и папки в архив или создать новый
+    #[command(
+        about = t!("Добавить файлы и папки в архив или создать новый (ZIP, 7z, TAR)", "Add files and folders to an archive or create a new one (ZIP, 7z, TAR)"),
+        long_about = t!("\
+Добавляет файлы и папки (со всем содержимым) в архив. Если архива нет, создаёт его: формат — по
+расширению имени: .zip, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst (и короткие .tgz, .tbz2,
+.txz, .tzst). В RAR и в одиночные .gz/.bz2/.xz/.zst добавлять нельзя.
+
+В ZIP, 7z и TAR новое дописывается в конец самого архива: вторая копия на диске не нужна. Если
+файлы заменяются (--overwrite) или это сжатый TAR, архив пишется заново рядом — на это нужно место
+размером с архив. При ошибке, остановке или сбое питания остаётся прежний архив.
+
+Если файлы внутри зашифрованы, новые шифруются тем же паролем (AES-256), поэтому он обязателен.
+Для нового ZIP или 7z -p ставит пароль. Исходные файлы не удаляются и не меняются.",
+        "\
+Adds files and folders (with all their contents) to an archive. If the archive does not exist, it is
+created; the format follows the extension: .zip, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst (and
+the short .tgz, .tbz2, .txz, .tzst). Nothing can be added to RAR and to single .gz/.bz2/.xz/.zst.
+
+In ZIP, 7z and TAR new data goes to the end of the archive itself, so no second copy is needed. When
+files are replaced (--overwrite) or the archive is a compressed TAR, it is written anew next to the
+old one, which needs as much free space as the archive takes. After an error, a stop or a power
+failure the old archive remains.
+
+If the files inside are encrypted, new ones are encrypted with the same password (AES-256), so it is
+required. For a new ZIP or 7z, -p sets the password. The source files are not deleted or changed."),
+        after_long_help = t!("\
+Примеры:
+  easyzip-cli add D:\\архив.zip D:\\Фото D:\\readme.txt      добавить (или создать) архив
+  easyzip-cli add D:\\архив.7z отчёт.docx --to \"Документы/2026\"
+  easyzip-cli add D:\\архив.7z D:\\Фото -p ПАРОЛЬ --level max
+  easyzip-cli add D:\\архив.zip *.txt --overwrite            заменить файлы, которые уже есть
+
+Коды выхода: 0 — готово; 3 — не хватает места; 4 — нужен пароль или он неверный; 6 — такие файлы в
+архиве уже есть (--overwrite или --skip-existing); 130 — остановлено; 1 — другая ошибка.",
+        "\
+Examples:
+  easyzip-cli add D:\\archive.zip D:\\Photos D:\\readme.txt   add to the archive (or create it)
+  easyzip-cli add D:\\archive.7z report.docx --to \"Documents/2026\"
+  easyzip-cli add D:\\archive.7z D:\\Photos -p PASSWORD --level max
+  easyzip-cli add D:\\archive.zip *.txt --overwrite          replace the files already there
+
+Exit codes: 0 — done; 3 — not enough space; 4 — a password is needed or is wrong; 6 — the archive
+already has these files (--overwrite or --skip-existing); 130 — stopped; 1 — another error."),
+        override_usage = t!("easyzip-cli add АРХИВ ФАЙЛ… [--to ПАПКА] [--overwrite | --skip-existing] [--level СЖАТИЕ] [-p ПАРОЛЬ]", "easyzip-cli add ARCHIVE FILE… [--to FOLDER] [--overwrite | --skip-existing] [--level LEVEL] [-p PASSWORD]"),
+        after_help = t!("Подробно, с примерами и кодами выхода: easyzip-cli help add", "Details, examples and exit codes: easyzip-cli help add"),
+        help_template = template(),
+        disable_help_flag = true
+    )]
+    Add(AddArgs),
+
     // Подробная справка по команде
     #[command(about = t!("Подробная справка по команде", "Detailed help for a command"), override_usage = t!("easyzip-cli help [КОМАНДА]", "easyzip-cli help [COMMAND]"), help_template = template(), disable_help_flag = true)]
     Help {
-        // check, list, extract или unpack; без неё — общая справка
-        #[arg(help = t!("check, list, extract или unpack; без неё — общая справка", "check, list, extract or unpack; without it, general help"), value_name = t!("КОМАНДА", "COMMAND"))]
+        // check, list, extract, unpack или add; без неё — общая справка
+        #[arg(help = t!("check, list, extract, unpack или add; без неё — общая справка", "check, list, extract, unpack or add; without it, general help"), value_name = t!("КОМАНДА", "COMMAND"))]
         command: Option<String>,
     },
 }
@@ -548,6 +601,40 @@ struct UnpackArgs {
     dry_run: bool,
 }
 
+#[derive(Args)]
+#[command(next_help_heading = t!("Параметры", "Options"))]
+struct AddArgs {
+    #[command(flatten)]
+    src: Source,
+    #[arg(help = t!("Файлы и папки, которые добавить (можно * и ?)", "Files and folders to add (* and ? are allowed)"), value_name = t!("ФАЙЛ", "FILE"), required = true, display_order = 2)]
+    files: Vec<PathBuf>,
+    #[arg(help = t!("Папка внутри архива (по умолчанию — корень)", "Folder inside the archive (default: the root)"), long, value_name = t!("ПАПКА", "FOLDER"), default_value = "", hide_default_value = true, display_order = 10)]
+    to: String,
+    #[arg(help = t!("Заменять файлы, которые уже есть в архиве", "Replace files that are already in the archive"), long, conflicts_with = "skip_existing", display_order = 11)]
+    overwrite: bool,
+    #[arg(help = t!("Оставлять файлы, которые уже есть в архиве, как были", "Leave files that are already in the archive as they are"), long, display_order = 12)]
+    skip_existing: bool,
+    #[arg(
+        help = t!("Сжатие: store (без сжатия), fast, normal или max (по умолчанию normal)", "Compression: store (none), fast, normal or max (default: normal)"),
+        long,
+        value_enum,
+        default_value = "normal",
+        value_name = t!("СЖАТИЕ", "LEVEL"),
+        hide_possible_values = true,
+        hide_default_value = true,
+        display_order = 13
+    )]
+    level: LevelArg,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LevelArg {
+    Store,
+    Fast,
+    Normal,
+    Max,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum ModeArg {
     Auto,
@@ -558,7 +645,7 @@ enum ModeArg {
 
 /// Старая форма без команды: `АРХИВ …` → `unpack АРХИВ …`, `--list` → list, `--extract` → extract.
 fn with_command(mut args: Vec<OsString>) -> Vec<OsString> {
-    const KNOWN: [&str; 9] = ["check", "list", "extract", "unpack", "help", "-h", "--help", "-V", "--version"];
+    const KNOWN: [&str; 10] = ["check", "list", "extract", "unpack", "add", "help", "-h", "--help", "-V", "--version"];
     let Some(first) = args.get(1) else { return args };
     if KNOWN.iter().any(|k| first == k) {
         return args;
@@ -626,6 +713,27 @@ fn fail(e: &anyhow::Error) -> ExitCode {
         Some(EzError::Cancelled) => {
             eprintln!("{}", t!("Остановлено.", "Stopped."));
             ExitCode::from(EXIT_CANCELLED)
+        }
+        Some(EzError::Exists(names)) => {
+            let more = names.len().saturating_sub(20);
+            for n in names.iter().take(20) {
+                eprintln!("  {n}");
+            }
+            if more > 0 {
+                eprintln!("{}", tf!("  …и ещё {}", "  …and {} more", more));
+            }
+            report!(
+                "{}",
+                t!(
+                    "Ошибка: в архиве уже есть такие файлы (список выше): добавьте --overwrite, чтобы заменить их, или --skip-existing, чтобы оставить",
+                    "Error: the archive already has these files (listed above): add --overwrite to replace them or --skip-existing to keep them"
+                )
+            );
+            ExitCode::from(EXIT_CONFLICT)
+        }
+        Some(EzError::NoSpace { .. }) => {
+            report!("{}", tf!("Ошибка: {e:#}", "Error: {e:#}"));
+            ExitCode::from(EXIT_NO_SPACE)
         }
         None => {
             report!("{}", tf!("Ошибка: {e:#}", "Error: {e:#}"));
@@ -1152,6 +1260,107 @@ fn cmd_unpack(args: UnpackArgs, ctx: &Ctx) -> ExitCode {
     }
 }
 
+/// Раскрыть `*` и `?` в имени файла: оболочки Windows этого не делают.
+fn expand(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    fn fits(mask: &[char], name: &[char]) -> bool {
+        match mask.first() {
+            None => name.is_empty(),
+            Some('*') => (0..=name.len()).any(|i| fits(&mask[1..], &name[i..])),
+            Some(c) => name.first().is_some_and(|n| *c == '?' || c == n) && fits(&mask[1..], &name[1..]),
+        }
+    }
+    let lower = |s: &std::ffi::OsStr| s.to_string_lossy().to_lowercase().chars().collect::<Vec<_>>();
+    let mut out = Vec::new();
+    for f in files {
+        let mask = f.file_name().map(lower).unwrap_or_default();
+        let dir = f.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), PathBuf::from);
+        match std::fs::read_dir(&dir) {
+            Ok(list) if mask.iter().any(|c| "*?".contains(*c)) => {
+                let mut found: Vec<PathBuf> =
+                    list.flatten().filter(|e| fits(&mask, &lower(&e.file_name()))).map(|e| e.path()).collect();
+                found.sort();
+                out.append(&mut found);
+            }
+            _ => out.push(f),
+        }
+    }
+    out
+}
+
+fn cmd_add(args: AddArgs, ctx: &Ctx) -> ExitCode {
+    use easyzip::add::{AddOptions, Existing, Level, add};
+    use easyzip::util::plural;
+    let files = expand(args.files);
+    if files.is_empty() {
+        report!("{}", t!("Ошибка: таких файлов нет", "Error: no such files"));
+        return ExitCode::from(EXIT_ERROR);
+    }
+    let mut opts = AddOptions {
+        into: args.to,
+        password: password_of(&args.src),
+        level: match args.level {
+            LevelArg::Store => Level::Store,
+            LevelArg::Fast => Level::Fast,
+            LevelArg::Normal => Level::Normal,
+            LevelArg::Max => Level::Max,
+        },
+        existing: match (args.overwrite, args.skip_existing) {
+            (true, _) => Existing::Replace,
+            (_, true) => Existing::Skip,
+            _ => Existing::Ask,
+        },
+        encoding: args.src.encoding.clone(),
+    };
+    loop {
+        match with_progress(ctx, None, || add(&args.src.archive, &files, &opts, ctx)) {
+            Ok(r) => {
+                for line in ctx.progress.take_log() {
+                    println!("{}", tf!("Заметка: {line}", "Note: {line}"));
+                }
+                let archive = args.src.archive.display();
+                if r.files + r.dirs == 0 {
+                    println!(
+                        "{}",
+                        tf!("Добавлять нечего: всё уже есть в {archive}", "Nothing to add: everything is already in {archive}")
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                let mut what = plural(r.files, t!("файл", "file"), t!("файла", "files"), t!("файлов", "files"));
+                if r.dirs > 0 {
+                    what += &format!(", {}", plural(r.dirs, t!("папка", "folder"), t!("папки", "folders"), t!("папок", "folders")));
+                }
+                if r.replaced > 0 {
+                    what += &tf!(", из них заменено: {}", ", replaced: {}", r.replaced);
+                }
+                if r.skipped > 0 {
+                    what += &tf!("; пропущено: {}", "; skipped: {}", r.skipped);
+                }
+                let size = human(r.size_after);
+                if r.created {
+                    println!("{}", tf!("Готово: создан {archive} ({what}; {size})", "Done: created {archive} ({what}; {size})"));
+                } else {
+                    let before = human(r.size_before);
+                    println!(
+                        "{}",
+                        tf!(
+                            "Готово: в {archive} добавлено {what} ({before} → {size})",
+                            "Done: added to {archive}: {what} ({before} → {size})"
+                        )
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) if matches!(error_kind(&e), Some(EzError::NeedPassword)) && opts.password.is_none() && can_ask() => {
+                match ask_password() {
+                    Some(pw) => opts.password = Some(pw),
+                    None => return need_password(),
+                }
+            }
+            Err(e) => return fail(&e),
+        }
+    }
+}
+
 fn cmd_help(command: Option<String>) -> ExitCode {
     let mut cli = Cli::command();
     cli.build();
@@ -1168,8 +1377,8 @@ fn cmd_help(command: Option<String>) -> ExitCode {
             report!(
                 "{}",
                 tf!(
-                    "Ошибка: нет команды «{name}». Команды: check, list, extract, unpack.",
-                    "Error: no command “{name}”. Commands: check, list, extract, unpack."
+                    "Ошибка: нет команды «{name}». Команды: check, list, extract, unpack, add.",
+                    "Error: no command “{name}”. Commands: check, list, extract, unpack, add."
                 )
             );
             ExitCode::from(2)
@@ -1214,6 +1423,7 @@ fn main() -> ExitCode {
         Cmd::List(args) => cmd_list(args, &ctx),
         Cmd::Extract(args) => cmd_extract(args, &ctx),
         Cmd::Unpack(args) => cmd_unpack(args, &ctx),
+        Cmd::Add(args) => cmd_add(args, &ctx),
         Cmd::Help { command } => return cmd_help(command),
     };
     let n = [0u8, EXIT_ERROR, 2, EXIT_NO_SPACE, EXIT_PASSWORD, EXIT_CONFIRM, EXIT_CONFLICT, EXIT_CANCELLED]

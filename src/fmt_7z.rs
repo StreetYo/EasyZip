@@ -50,7 +50,7 @@ pub struct SevenZJob {
     header_password: Option<String>,
 }
 
-fn sz_err(e: SzError) -> anyhow::Error {
+pub(crate) fn sz_err(e: SzError) -> anyhow::Error {
     match e {
         SzError::PasswordRequired => EzError::NeedPassword.into(),
         SzError::MaybeBadPassword(_) => EzError::WrongPassword.into(),
@@ -165,6 +165,7 @@ pub fn analyze(path: &Path, settings: &Settings, _ctx: &Ctx) -> Result<Box<dyn J
         dest: dest.clone(),
         strip_root,
         parts_size: cur_size,
+        add_blocked: crate::half_unpacked(resumed),
         ..Default::default()
     };
     let mut units = Vec::new();
