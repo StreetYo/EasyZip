@@ -9,6 +9,7 @@ use easyzip::human;
 use eframe::egui::{self, Key, Layout, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use egui_extras::{Column, TableBuilder};
 
+use super::band::Drawn;
 use super::drives;
 use super::extract::Outcome;
 use super::model::{Kind, Location, Row, SortBy, is_archive_name};
@@ -170,6 +171,9 @@ impl App {
     // ----------------------------------------------------------------------------- клавиатура
 
     fn keyboard(&mut self, ctx: &egui::Context) {
+        if self.band_keys(ctx) {
+            return;
+        }
         let asking = self.password.is_some() || self.confirm_delete.is_some() || self.pack.is_some() || !self.exists.is_empty();
         if self.p().rename.is_some() || self.dialog.is_some() || asking {
             return;
@@ -373,13 +377,14 @@ impl App {
             }
             let frac = (done as f32 / total as f32).min(1.0);
             let percent = (frac * 100.0) as u32;
-            let bar = match super::eta(done, total, elapsed) {
-                Some(left) => tf!("{percent} %  ·  осталось ~{}", "{percent}%  ·  ~{} left", super::fmt_duration(left)),
+            let (speed, left) = pr.pace();
+            let bar = match left {
+                Some(left) => tf!("{percent} %  ·  осталось ~{}", "{percent}%  ·  ~{} left", super::fmt_left(left)),
                 None => format!("{percent} %"),
             };
             let mut stats = tf!("{} из {} · прошло {clock}", "{} of {} · elapsed {clock}", human(done), human(total));
-            if elapsed >= Duration::from_secs(1) {
-                stats += &tf!(" · {}/с", " · {}/s", human((done as f64 / elapsed.as_secs_f64()) as u64));
+            if let Some(speed) = speed {
+                stats += &tf!(" · {}/с", " · {}/s", human(speed));
             }
             ui.add(egui::Label::new(&t.title).truncate()).on_hover_text(&t.title);
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
@@ -730,7 +735,9 @@ impl App {
         let other_archive = dual && matches!(self.panes[1 - pane_index].loc, Location::Archive { .. });
         let paste_ok = shell::clipboard_has_files();
         // Пустое место списка: строки таблицы рисуются поверх и перехватывают свои щелчки.
-        let bg = ui.interact(ui.available_rect_before_wrap(), ui.scope_id().with(("list-bg", pane_index)), Sense::click());
+        let bg = ui.interact(ui.available_rect_before_wrap(), ui.scope_id().with(("list-bg", pane_index)), Sense::click_and_drag());
+        let band_offset = self.band_scroll(ctx);
+        let band_active = self.band.is_some();
         #[cfg(debug_assertions)]
         {
             LIST_RECT.lock().unwrap()[pane_index] = bg.rect;
@@ -742,6 +749,8 @@ impl App {
             d.insert_temp(table_id, width);
             old.is_some_and(|w| (w - width).abs() > 0.5)
         });
+        // Текст в ячейках не выделяется: нажатие на него — это нажатие на строку.
+        ui.style_mut().interaction.selectable_labels = false;
         let pane = &mut self.panes[pane_index];
         let mut table = TableBuilder::new(ui)
             .id_salt(("table", pane_index, columns.len(), pane.loc.address()))
@@ -758,19 +767,23 @@ impl App {
         if let Some(r) = pane.scroll_to.take() {
             table = table.scroll_to_row(r, None);
         }
+        if let Some(y) = band_offset {
+            table = table.vertical_scroll_offset(y);
+        }
         let mut sort_click = None;
         let mut clicked: Option<(usize, egui::Modifiers)> = None;
         let mut double: Option<usize> = None;
         let mut menu: Option<(usize, Action)> = None;
         let mut secondary: Option<usize> = None;
         let mut drag: Option<usize> = None;
+        let mut band = bg.drag_started_by(egui::PointerButton::Primary);
         let mut rename_done: Option<bool> = None;
         let sort = pane.sort;
         let rows = &pane.rows;
         let selected = &pane.selected;
         let rename = &mut pane.rename;
         let icons = &mut self.icons;
-        table
+        let list = table
             .header(30.0, |mut header| {
                 for (by, title, _) in &columns {
                     header.col(|ui| {
@@ -805,25 +818,24 @@ impl App {
                     let i = row.index();
                     let r = &rows[i];
                     row.set_hovered(false);
+                    // Значок и имя: за них файл перетаскивают, с остальной строки начинается поле.
+                    let mut grip = egui::Rect::NOTHING;
                     for (by, _, _) in &columns {
                         // Подсветка — одна на всю строку, со скруглением; рисуется под первой ячейкой.
                         let first = *by == SortBy::Name;
                         row.col(|ui| {
                             if first {
-                                paint_row(ui, list_right, selected.contains(&i), is_active || !dual);
+                                paint_row(ui, list_right, selected.contains(&i), is_active || !dual, !band_active);
                             }
                             match by {
                                 SortBy::Name => {
-                                    match icons.icon(ui.ctx(), r) {
-                                        Some(t) => {
-                                            ui.add(egui::Image::new(&t).fit_to_exact_size(egui::vec2(16.0, 16.0)));
-                                        }
+                                    let icon = match icons.icon(ui.ctx(), r) {
+                                        Some(t) => ui.add(egui::Image::new(&t).fit_to_exact_size(egui::vec2(16.0, 16.0))),
                                         None => {
-                                            ui.label(
-                                                theme::icon(if r.kind.is_dir() { ic::FOLDER } else { ic::DOCUMENT }, 14.0).weak(),
-                                            );
+                                            ui.label(theme::icon(if r.kind.is_dir() { ic::FOLDER } else { ic::DOCUMENT }, 14.0).weak())
                                         }
-                                    }
+                                    };
+                                    grip = icon.rect.expand(4.0);
                                     if let Some((_, text, first)) = rename.as_mut().filter(|(ri, _, _)| *ri == i) {
                                         let resp = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
                                         if *first {
@@ -837,7 +849,7 @@ impl App {
                                         if r.hidden {
                                             text = text.weak();
                                         }
-                                        ui.add(egui::Label::new(text).truncate().selectable(false));
+                                        grip |= ui.add(egui::Label::new(text).truncate().selectable(false)).rect.expand(4.0);
                                         if r.encrypted {
                                             let tip = if r.kind.is_dir() {
                                                 t!("Внутри есть зашифрованные файлы", "Contains encrypted files")
@@ -879,7 +891,13 @@ impl App {
                     }
                     let resp = row.response();
                     if resp.drag_started() {
-                        drag = Some(i);
+                        let from = resp.ctx.input(|i| i.pointer.press_origin());
+                        let grabbed = from.is_none_or(|p| grip.x_range().contains(p.x)) || selected.contains(&i);
+                        if grabbed || !resp.drag_started_by(egui::PointerButton::Primary) {
+                            drag = Some(i);
+                        } else {
+                            band = true;
+                        }
                     } else if resp.double_clicked() {
                         double = Some(i);
                     } else if resp.clicked() {
@@ -1023,6 +1041,22 @@ impl App {
                     });
                 });
             });
+        let table_style = &ui.visuals().table;
+        let list = Drawn {
+            view: list.inner_rect,
+            offset: list.state.unclamped_offset().y,
+            stride: ROW_HEIGHT + table_style.cell_margin.sum().y + table_style.row_stroke.width,
+        };
+        if bg.clicked() && ctx.input(|i| i.modifiers.is_none()) && bg.interact_pointer_pos().is_some_and(|p| list.view.contains(p)) {
+            // Щелчок по свободному месту снимает выделение.
+            let p = self.pm();
+            p.selected.clear();
+            p.anchor = None;
+        }
+        if band {
+            self.band_start(&list, ctx);
+        }
+        self.band_update(list, ui);
         if let Some(by) = sort_click {
             self.sort_by(by);
         }
@@ -1333,14 +1367,14 @@ impl App {
 }
 
 /// Подсветка строки списка: выделение (в неактивной панели — серое) или строка под курсором.
-fn paint_row(ui: &egui::Ui, right: f32, selected: bool, active: bool) {
+fn paint_row(ui: &egui::Ui, right: f32, selected: bool, active: bool, hover: bool) {
     let p = pal(ui);
     let cell = ui.max_rect();
     let rect = egui::Rect::from_min_max(pos2(cell.left() - 8.0, cell.top() + 1.0), pos2(right, cell.bottom() - 1.0));
     let fill = match (selected, active) {
         (true, true) => p.select,
         (true, false) => p.select_dim,
-        _ if ui.rect_contains_pointer(rect) => p.hover,
+        _ if hover && ui.rect_contains_pointer(rect) => p.hover,
         _ => return,
     };
     // Ячейка обрезает рисование по своей ширине — строке нужна вся ширина списка.
@@ -1492,7 +1526,12 @@ impl eframe::App for App {
 
         // Перетаскивание наружу — после отрисовки кадра (Windows ведёт его сама до «броска»).
         if let Some(pane) = self.drag_request.take() {
-            self.start_drag(pane, &ctx);
+            // В проверках кнопка мыши не нажата: Windows «бросила» бы файлы туда, где стоит курсор.
+            if cfg!(debug_assertions) && std::env::var_os("EASYZIP_TEST_SCRIPT").is_some() {
+                eprintln!("drag from pane {pane}: {} selected", self.panes[pane].selected.len());
+            } else {
+                self.start_drag(pane, &ctx);
+            }
         }
 
         if !self.tasks.is_empty()
@@ -1611,6 +1650,43 @@ pub(super) fn run_test_script(app: &mut App, ctx: &egui::Context) {
             let steps = [go(from), vec![], press(from, true), go(from.lerp(to, 0.5)), go(to), vec![], press(to, false), vec![]];
             SYNTH.lock().unwrap().extend(steps);
             ctx.request_repaint();
+        }
+        // Выделение полем: «band:x1,y1,x2,y2|клавиши|сколько кадров держать». x — от левого края списка
+        // (отрицательный — от правого), y — от верха первой строки, с 5000 — от нижнего края списка.
+        // Клавиши: ctrl, shift — держать с начала; esc — нажать в конце; right — тянуть правой кнопкой.
+        "band" => {
+            let mut parts = arg.split('|');
+            let v: Vec<f32> = parts.next().unwrap().split(',').filter_map(|v| v.parse().ok()).collect();
+            let (keys, hold) = (parts.next().unwrap_or(""), parts.next().and_then(|v| v.parse().ok()).unwrap_or(1));
+            let r = LIST_RECT.lock().unwrap()[app.active];
+            let at = |x: f32, y: f32| {
+                let x = if x < 0.0 { r.right() + x } else { r.left() + x };
+                pos2(x, if y >= 5000.0 { r.bottom() + y - 5000.0 } else { r.top() + 31.0 + y })
+            };
+            let (from, to) = (at(v[0], v[1]), at(v[2], v[3]));
+            let modifiers = match keys {
+                "ctrl" => egui::Modifiers { ctrl: true, command: true, ..Default::default() },
+                "shift" => egui::Modifiers::SHIFT,
+                _ => egui::Modifiers::NONE,
+            };
+            let button = if keys == "right" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+            let press = |pos, pressed| vec![egui::Event::PointerButton { pos, button, pressed, modifiers }];
+            let go = |pos| vec![egui::Event::PointerMoved(pos)];
+            let mut steps = vec![vec![egui::Event::ModifiersChanged(modifiers)], go(from), vec![], press(from, true)];
+            steps.extend([go(from.lerp(to, 0.5)), go(to)]);
+            steps.extend(vec![vec![]; hold]);
+            if keys == "esc" {
+                let key = |pressed| egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers };
+                steps.extend([vec![key(true)], vec![key(false)], go(to + vec2(0.0, 1.0))]);
+            }
+            steps.extend([press(to, false), vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)], vec![]]);
+            SYNTH.lock().unwrap().extend(steps);
+            ctx.request_repaint();
+        }
+        "sel" => {
+            let p = app.p();
+            let names: Vec<&str> = p.selected.iter().map(|&i| p.rows[i].name.as_str()).collect();
+            eprintln!("sel {arg}: {names:?} anchor={:?} cursor={:?} band={}", p.anchor, p.cursor, app.band.is_some());
         }
         // Клавиша: «key:ctrl+T», «key:ctrl+shift+Tab».
         "key" => {

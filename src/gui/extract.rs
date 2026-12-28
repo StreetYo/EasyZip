@@ -10,7 +10,7 @@ use easyzip::{Analysis, Ctx, EzError, Job, Mode, RunOptions, Settings, analyze, 
 use eframe::egui::{self, Color32, RichText};
 
 use super::theme::{self, Btn, button, ic};
-use super::{AMBER, GOOD, RED, eta, fmt_clock, fmt_duration};
+use super::{AMBER, GOOD, RED, fmt_clock, fmt_left};
 
 type AnalysisResult = anyhow::Result<Box<dyn Job>>;
 type RunResult = (Box<dyn Job>, anyhow::Result<()>);
@@ -631,8 +631,9 @@ impl ExtractDialog {
         let frac = if total > 0 { (done as f32 / total as f32).min(1.0) } else { 0.0 };
         let elapsed = started.elapsed();
         let percent = (frac * 100.0) as u32;
-        let bar = match eta(done, total, elapsed) {
-            Some(left) => tf!("{percent} %  ·  осталось ~{}", "{percent}%  ·  ~{} left", fmt_duration(left)),
+        let (speed, left) = p.pace();
+        let bar = match left {
+            Some(left) => tf!("{percent} %  ·  осталось ~{}", "{percent}%  ·  ~{} left", fmt_left(left)),
             None => format!("{percent} %"),
         };
         ui.add_space(4.0);
@@ -643,9 +644,8 @@ impl ExtractDialog {
         ui.horizontal_wrapped(|ui| {
             ui.label(tf!("{} из {}", "{} of {}", human(done), human(total)));
             ui.label(RichText::new(tf!("· прошло {}", "· elapsed {}", fmt_clock(elapsed.as_secs()))).weak());
-            if elapsed >= Duration::from_secs(1) {
-                let speed = done as f64 / elapsed.as_secs_f64();
-                ui.label(RichText::new(tf!("· {}/с", "· {}/s", human(speed as u64))).weak());
+            if let Some(speed) = speed {
+                ui.label(RichText::new(tf!("· {}/с", "· {}/s", human(speed))).weak());
             }
             if p.freed() > 0 {
                 ui.label(

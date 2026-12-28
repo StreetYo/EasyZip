@@ -16,6 +16,7 @@
 pub mod lang;
 
 pub mod journal;
+mod pace;
 pub mod punch;
 pub mod space;
 pub mod state;
@@ -36,6 +37,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Result, bail};
 
@@ -218,10 +220,13 @@ pub struct Progress {
     stage: Mutex<String>,
     current: Mutex<String>,
     log: Mutex<Vec<String>>,
+    /// Скользящая скорость и с какого момента она отсчитывает время.
+    pace: Mutex<(Option<Instant>, pace::Pace)>,
 }
 
 impl Progress {
     pub fn reset(&self, total: u64) {
+        *self.pace.lock().unwrap() = Default::default();
         self.total.store(total, Ordering::Relaxed);
         self.done.store(0, Ordering::Relaxed);
         self.freed.store(0, Ordering::Relaxed);
@@ -240,6 +245,14 @@ impl Progress {
     }
     pub fn total(&self) -> u64 {
         self.total.load(Ordering::Relaxed)
+    }
+    /// Скорость (байт в секунду) и сколько секунд осталось — по скользящей средней. Замер делает сам
+    /// вызов, так что показывающий ход работы должен звать его регулярно.
+    pub fn pace(&self) -> (Option<u64>, Option<u64>) {
+        let mut p = self.pace.lock().unwrap();
+        let now = p.0.get_or_insert_with(Instant::now).elapsed().as_secs_f64();
+        p.1.feed(now, self.done(), self.total());
+        (p.1.speed(), p.1.left())
     }
     pub fn freed(&self) -> u64 {
         self.freed.load(Ordering::Relaxed)

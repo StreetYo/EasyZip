@@ -36,7 +36,7 @@ use windows::Win32::System::Ole::{
     CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropSource, IDropSource_Impl,
     IDropTarget, IDropTarget_Impl, RegisterDragDrop, RevokeDragDrop,
 };
-use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, DROPDESCRIPTION, DROPFILES, DROPIMAGE_INVALID, DROPIMAGE_NONE, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE,
@@ -736,7 +736,8 @@ impl IDropSource_Impl for ArchiveSource_Impl {
         if fescapepressed.as_bool() {
             return DRAGDROP_S_CANCEL;
         }
-        if grfkeystate.0 & MK_LBUTTON.0 != 0 {
+        // Тянуть можно и правой кнопкой.
+        if grfkeystate.0 & (MK_LBUTTON.0 | MK_RBUTTON.0) != 0 {
             return S_OK;
         }
         let accepted = self.effect.load(std::sync::atomic::Ordering::Relaxed) != DROPEFFECT_NONE.0;

@@ -46,9 +46,9 @@ installs the program only for you, so administrator rights are not needed. The d
   opens the EasyZip page in Settings, where you confirm it yourself;
 - the `easyzip` and `easyzip-cli` commands in the terminal (the program folder is added to PATH).
 
-**Updating.** Once a day EasyZip asks GitHub whether there is a new version. If there is, an “Update to …” button
-appears on the right of the title bar. There are no windows to close, and you can ignore the button for as long as you
-like. When you click it, the installer is downloaded (the progress is shown on the button itself, a second click stops
+**Updating.** When it starts, and then every three hours, EasyZip asks GitHub whether there is a new version. If there
+is, an “Update to …” button appears on the right of the title bar. There are no windows to close, and you can ignore the
+button for as long as you like. When you click it, the installer is downloaded (the progress is shown on the button itself, a second click stops
 it), checked against its SHA-256 checksum and installed; then the program reopens with the same tabs. The update waits
 while something is being unpacked or added, or while other EasyZip windows or files from archives are open. To check
 yourself: “⌄” → “Check for updates”; your current version is shown there too. GitHub receives only a request with the
@@ -66,7 +66,7 @@ Without a window (for scripts and AI agents): `EasyZip-Setup-<version>.exe /S` i
 removes. Options: `--dir FOLDER`, `--no-desktop`, `--no-start-menu`, `--no-default`, `--no-path`; the full list is
 in `/?`. Exit codes: 0: done, 1: error, 2: wrong options, 3: EasyZip is running, 4: not installed, 5: a newer version
 is installed (use `--allow-downgrade` to go back). PowerShell does not wait for programs with a window, so use
-`Start-Process .\EasyZip-Setup-0.4.4.exe -ArgumentList '/S' -Wait`.
+`Start-Process .\EasyZip-Setup-0.4.5.exe -ArgumentList '/S' -Wait`.
 
 ## The file manager
 
@@ -89,6 +89,13 @@ It works like File Explorer and 7-Zip File Manager at once:
 - The main buttons are at the bottom right: “Add to archive” (“Add” in an open archive), “Unpack” and “Two panes”. The
   “⌄” button to the left of the tabs is the menu: the list of tabs, hidden files, **the window background** (frosted
   glass, light or dark), the log, checking for updates. Everything else is in the right-click menu and on the keyboard.
+- While files are being extracted, a line above the status bar shows the percentage, how long is left, how much is done and
+  the speed. The speed and the time left are a moving average: the longer the work, the steadier it is (from 20 seconds to
+  2 minutes).
+- **Selecting** works by clicking (with Ctrl and Shift), from the keyboard or with a selection box, as in File Explorer:
+  press an empty place in the list or in a row and drag. With Ctrl the box toggles the files it touches, with Shift it adds
+  them; at the edge the list scrolls by itself, and Esc brings the previous selection back. Dragging the icon, the name or
+  a row that is already selected drags the files.
 - File operations: new folder, renaming, deleting to the Recycle Bin or **permanently** (Shift+Delete, with a separate
   confirmation), copying and pasting through the clipboard (works together with File Explorer), properties, “Show in
   File Explorer”.
@@ -257,7 +264,7 @@ For installed copies to see the new version, create a GitHub release tagged `v<v
 the same name:
 
 ```powershell
-gh release create v0.4.4 dist\EasyZip-Setup-0.4.4.exe --title "EasyZip 0.4.4" --notes "What is new"
+gh release create v0.4.5 dist\EasyZip-Setup-0.4.5.exe --title "EasyZip 0.4.5" --notes "What is new"
 ```
 
 The texts are stored in the code in pairs: `t!("Открыть", "Open")`, or `tf!(…)` with substitutions (see `src/lang.rs`).

@@ -1,6 +1,6 @@
 //! Обновление программы с GitHub.
 //!
-//! Раз в сутки в фоне узнаём номер последнего выпуска. Если он новее, в полосе вкладок появляется
+//! При запуске и потом раз в несколько часов в фоне узнаём номер последнего выпуска. Если он новее, в полосе вкладок появляется
 //! кнопка «Обновить до …» — и всё: никаких окон, которые надо закрывать, а не нажимать её можно
 //! сколько угодно. По щелчку установщик скачивается, сверяется по SHA-256 и ставится без окон,
 //! после чего программа открывается с теми же вкладками. Во время распаковки обновление ждёт.
@@ -26,11 +26,14 @@ use super::{AMBER, App, GOOD, http, settings};
 pub const AFTER_UPDATE: &str = "--after-update";
 
 const REPO: &str = "StreetYo/EasyZip";
-/// Как часто узнавать о новых версиях и когда попробовать снова, если не вышло.
-const EVERY: Duration = Duration::from_secs(24 * 3600);
-const RETRY: Duration = Duration::from_secs(3 * 3600);
-/// Первая проверка — не сразу: открытию архива она мешать не должна.
+/// Как часто узнавать о новых версиях, пока окно открыто, и когда попробовать снова, если не вышло.
+const EVERY: Duration = Duration::from_secs(3 * 3600);
+const RETRY: Duration = Duration::from_secs(15 * 60);
+/// Проверка при запуске — не сразу: открытию архива она мешать не должна.
 const FIRST: Duration = Duration::from_secs(5);
+/// Если только что проверяло другое окно, подождать: архивы открывают и по десять подряд, а GitHub
+/// отвечает на 60 запросов в час.
+const PAUSE: Duration = Duration::from_secs(2 * 60);
 /// Больше установщик быть не может — значит, скачивается что-то не то.
 const MAX_SIZE: u64 = 300 << 20;
 
@@ -77,6 +80,22 @@ pub struct Updater {
     others: Option<(Instant, bool)>,
     /// Где нарисована кнопка.
     pub button: Rect,
+}
+
+/// Через сколько проверить обновление после запуска, если в прошлый раз проверяли в `checked`.
+fn first_check(checked: u64, now: u64) -> Duration {
+    // Часы могли перевести назад — «проверено в будущем» ничего не значит.
+    let since = Duration::from_secs(now.checked_sub(checked).unwrap_or(u64::MAX));
+    PAUSE.saturating_sub(since).max(FIRST)
+}
+
+/// Подождать `delay` по часам на стене: пока компьютер спит, время для `sleep` не идёт.
+fn wait(delay: Duration) {
+    let (began, wall) = (Instant::now(), SystemTime::now());
+    let gone = || began.elapsed().max(wall.elapsed().unwrap_or_default());
+    while let Some(rest) = delay.checked_sub(gone()).filter(|r| !r.is_zero()) {
+        std::thread::sleep(rest.min(Duration::from_secs(60)));
+    }
 }
 
 fn unix_now() -> u64 {
@@ -264,8 +283,9 @@ impl Updater {
         if let Phase::Idle = u.phase {
             clean_up();
         }
-        let since = Duration::from_secs(unix_now().saturating_sub(known["checked"].as_u64().unwrap_or(0)));
-        u.schedule(EVERY.saturating_sub(since).max(FIRST), ctx);
+        let first = first_check(known["checked"].as_u64().unwrap_or(0), unix_now());
+        // В проверках ждать незачем.
+        u.schedule(if cfg!(debug_assertions) { Duration::from_millis(300) } else { first }, ctx);
         u
     }
 
@@ -273,15 +293,13 @@ impl Updater {
         if feed().is_none() {
             return;
         }
-        // В проверках ждать незачем.
-        let delay = if cfg!(debug_assertions) { delay.min(Duration::from_millis(300)) } else { delay };
         self.spawn_check(delay, false, ctx);
     }
 
     fn spawn_check(&self, delay: Duration, manual: bool, ctx: &egui::Context) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            std::thread::sleep(delay);
+            wait(delay);
             if tx.send(Msg::Checked(check(), manual)).is_ok() {
                 ctx.request_repaint();
             }
@@ -388,10 +406,13 @@ impl Updater {
     }
 
     fn schedule_next(&self, ok: bool, ctx: &egui::Context) {
-        // Проверочному серверу хватает одного запроса.
-        if !cfg!(debug_assertions) {
-            self.schedule(if ok { EVERY } else { RETRY }, ctx);
+        let mut delay = if ok { EVERY } else { RETRY };
+        if cfg!(debug_assertions) {
+            // Проверочному серверу хватает одного запроса, если не просили иначе.
+            let Some(ms) = std::env::var("EASYZIP_TEST_UPDATE_EVERY").ok().and_then(|v| v.parse().ok()) else { return };
+            delay = Duration::from_millis(ms);
         }
+        self.schedule(delay, ctx);
     }
 
     fn remember(&self, found: Option<&Release>) {
@@ -692,4 +713,28 @@ pub fn clean_up() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_at_every_start() {
+        assert_eq!(first_check(0, 1_800_000_000), FIRST);
+        assert_eq!(first_check(1_800_000_000 - 3600, 1_800_000_000), FIRST);
+        // Другое окно спросило 20 секунд назад.
+        assert_eq!(first_check(1_800_000_000 - 20, 1_800_000_000), Duration::from_secs(100));
+        assert_eq!(first_check(1_800_000_000 - 118, 1_800_000_000), FIRST);
+        // Часы перевели назад.
+        assert_eq!(first_check(1_800_000_500, 1_800_000_000), FIRST);
+    }
+
+    #[test]
+    fn waits_as_long_as_asked() {
+        let t = Instant::now();
+        wait(Duration::from_millis(120));
+        assert!((110..600).contains(&t.elapsed().as_millis()));
+        wait(Duration::ZERO);
+    }
 }

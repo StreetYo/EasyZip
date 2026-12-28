@@ -1,6 +1,7 @@
 //! Файловый менеджер EasyZip: одна или две панели (как в 7-Zip), папки и архивы открываются
 //! одинаково, файлы — программами Windows, архив целиком распаковывается «на месте».
 
+mod band;
 mod chrome;
 mod dnd;
 mod drives;
@@ -50,16 +51,6 @@ pub fn info_row(ui: &mut egui::Ui, key: &str, value: impl FnOnce(&mut egui::Ui))
     });
 }
 
-pub fn fmt_duration(secs: u64) -> String {
-    if secs >= 3600 {
-        tf!("{} ч {} мин", "{} h {} min", secs / 3600, secs % 3600 / 60)
-    } else if secs >= 60 {
-        tf!("{} мин {} с", "{} min {} s", secs / 60, secs % 60)
-    } else {
-        tf!("{secs} с", "{secs} s")
-    }
-}
-
 /// Сколько прошло — по часам: 0:42, 12:34, 1:02:03.
 pub fn fmt_clock(secs: u64) -> String {
     if secs >= 3600 {
@@ -69,10 +60,28 @@ pub fn fmt_clock(secs: u64) -> String {
     }
 }
 
-/// Сколько секунд осталось при средней скорости с начала; `None`, пока оценивать рано.
-pub fn eta(done: u64, total: u64, elapsed: Duration) -> Option<u64> {
-    let secs = elapsed.as_secs_f64();
-    (secs >= 2.0 && done > 0 && total > done).then(|| ((total - done) as f64 * secs / done as f64) as u64)
+/// Сколько осталось — без лишней точности: это прогноз, а не часы.
+pub fn fmt_left(secs: u64) -> String {
+    let to = |step: u64| secs.div_ceil(step) * step;
+    match secs {
+        0..10 => tf!("{} с", "{} s", secs.max(1)),
+        10..60 => match to(5) {
+            60 => t!("1 мин", "1 min").into(),
+            s => tf!("{s} с", "{s} s"),
+        },
+        60..600 => match to(10) {
+            s if s % 60 == 0 => tf!("{} мин", "{} min", s / 60),
+            s => tf!("{} мин {} с", "{} min {} s", s / 60, s % 60),
+        },
+        600..3600 => match to(60) {
+            3600 => t!("1 ч", "1 h").into(),
+            s => tf!("{} мин", "{} min", s / 60),
+        },
+        _ => match to(300) {
+            s if s % 3600 == 0 => tf!("{} ч", "{} h", s / 3600),
+            s => tf!("{} ч {} мин", "{} h {} min", s / 3600, s % 3600 / 60),
+        },
+    }
 }
 
 fn fmt_time(t: SystemTime) -> String {
@@ -417,6 +426,8 @@ pub struct App {
     exists: Vec<pack::ExistsPrompt>,
     /// До какого времени держать окно впереди: после «броска» вперёд выходит получатель.
     front_until: Option<Instant>,
+    /// Выделение полем, пока его тянут.
+    band: Option<band::Band>,
     /// Архивы, в которые сейчас добавляются файлы.
     adding: Vec<PathBuf>,
     toast: Option<(Color32, String, Instant, Option<PathBuf>)>,
@@ -472,6 +483,7 @@ impl App {
             pack: None,
             exists: Vec::new(),
             front_until: None,
+            band: None,
             adding: Vec::new(),
             toast: None,
             quick: shell::known_folders(),
