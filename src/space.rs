@@ -18,15 +18,25 @@ pub fn existing_ancestor(path: &Path) -> PathBuf {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::fs::OpenOptions;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Globalization::{CP_ACP, GetOEMCP, WideCharToMultiByte};
     use windows_sys::Win32::Storage::FileSystem::{
-        GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetVolumeInformationW, GetVolumePathNameW,
+        GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA};
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA,
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    /// Из WinBase.h.
+    const DRIVE_FIXED: u32 = 3;
 
     const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x40;
 
@@ -62,6 +72,46 @@ mod imp {
         let mut flags = 0u32;
         let ok = unsafe { GetVolumeInformationW(root.as_ptr(), null_mut(), 0, null_mut(), null_mut(), &mut flags, null_mut(), 0) };
         ok != 0 && flags & FILE_SUPPORTS_SPARSE_FILES != 0
+    }
+
+    /// Диск, которому всё равно, в каком порядке читать и писать (SSD). Жёсткие диски, флешки, сеть и
+    /// всё, о чём Windows не говорит точно, — нет.
+    pub fn random_access_is_cheap(path: &Path) -> bool {
+        let Some(root) = volume_root(path) else { return false };
+        let wroot = wide(Path::new(&root));
+        if unsafe { GetDriveTypeW(wroot.as_ptr()) } != DRIVE_FIXED || !root.ends_with(":\\") {
+            return false;
+        }
+        // Доступ к данным диска не нужен — только спросить о его свойствах.
+        let device = format!("\\\\.\\{}", root.trim_end_matches('\\'));
+        let Ok(disk) = OpenOptions::new().access_mode(0).open(device) else { return false };
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut answer: DEVICE_SEEK_PENALTY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let mut ret = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                disk.as_raw_handle(),
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                &query as *const _ as *const _,
+                std::mem::size_of_val(&query) as u32,
+                &mut answer as *mut _ as *mut _,
+                std::mem::size_of_val(&answer) as u32,
+                &mut ret,
+                null_mut(),
+            )
+        };
+        ok != 0 && ret as usize >= std::mem::size_of_val(&answer) && answer.IncursSeekPenalty == 0
+    }
+
+    /// Свободная оперативная память.
+    pub fn free_memory() -> u64 {
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullAvailPhys } else { 1 << 30 }
     }
 
     /// Обнуляет диапазон файла с освобождением места (файл становится разреженным).
@@ -138,6 +188,12 @@ mod imp {
     pub fn supports_sparse(_path: &Path) -> bool {
         false
     }
+    pub fn free_memory() -> u64 {
+        4 << 30
+    }
+    pub fn random_access_is_cheap(_path: &Path) -> bool {
+        true
+    }
     pub fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, t!("разреженные файлы не поддерживаются", "sparse files are not supported")))
     }
@@ -152,7 +208,10 @@ mod imp {
     }
 }
 
-pub use imp::{allocated_size, ansi_bytes, free_space, oem_codepage, punch_hole, supports_sparse, volume_root};
+pub use imp::{
+    allocated_size, ansi_bytes, free_memory, free_space, oem_codepage, punch_hole, random_access_is_cheap, supports_sparse,
+    volume_root,
+};
 
 pub fn same_volume(a: &Path, b: &Path) -> bool {
     match (volume_root(a), volume_root(b)) {

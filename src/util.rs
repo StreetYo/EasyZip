@@ -1,7 +1,7 @@
 //! Общие помощники: размеры, имена файлов, пути назначения, запись файлов.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -18,6 +18,8 @@ pub const PER_FILE: u64 = 1024;
 pub const MIN_MARGIN: u64 = 64 << 20;
 pub const PART_SUFFIX: &str = ".easyzip-part";
 const COPY_BUF: usize = 1 << 20;
+/// Файл не больше этого при распаковке целиком помещается в память и пишется одним куском.
+pub const SMALL: usize = 1 << 20;
 
 pub fn human(n: u64) -> String {
     let n = n as f64;
@@ -187,6 +189,40 @@ pub fn find_conflicts<'a>(paths: impl IntoIterator<Item = &'a Path>) -> (Vec<Pat
     (conflicts, leftovers)
 }
 
+/// Записать готовый мелкий файл. Новый — сразу под своим именем; существующий заменяется через
+/// временный, чтобы при неудаче остался прежний.
+pub fn write_small(data: &[u8], dest: &Path, mtime: Option<SystemTime>) -> Result<()> {
+    let create = |p: &Path| OpenOptions::new().write(true).create_new(true).open(p);
+    let fill = |mut f: File| -> io::Result<()> {
+        f.write_all(data)?;
+        if let Some(t) = mtime {
+            let _ = f.set_modified(t);
+        }
+        Ok(())
+    };
+    let mut file = create(dest);
+    if matches!(&file, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| tf!("не удалось создать папку {}", "could not create folder {}", parent.display()))?;
+        }
+        file = create(dest);
+    }
+    let failed = || tf!("не удалось записать {}", "could not write {}", dest.display());
+    match file {
+        Ok(f) => fill(f).inspect_err(|_| drop(fs::remove_file(dest))).with_context(failed),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let part = part_path(dest);
+            File::create(&part)
+                .and_then(fill)
+                .and_then(|_| fs::rename(&part, dest))
+                .inspect_err(|_| drop(fs::remove_file(&part)))
+                .with_context(failed)
+        }
+        Err(e) => Err(e).with_context(|| tf!("не удалось создать {}", "could not create {}", dest.display())),
+    }
+}
+
 /// Записывает поток в файл через временный `<имя>.easyzip-part`.
 /// `durable` — сбросить данные на диск до переименования (обязательно перед освобождением
 /// места в архиве).
@@ -195,6 +231,17 @@ pub fn write_file(src: &mut dyn Read, dest: &Path, mtime: Option<SystemTime>, du
         fs::create_dir_all(parent)
             .with_context(|| tf!("не удалось создать папку {}", "could not create folder {}", parent.display()))?;
     }
+    let mut head = Vec::new();
+    if !durable {
+        // Мелкий файл: дождаться конца данных (там сверяется контрольная сумма) и записать сразу.
+        (&mut *src).take(SMALL as u64 + 1).read_to_end(&mut head)?;
+        if head.len() <= SMALL {
+            write_small(&head, dest, mtime)?;
+            ctx.progress.add(head.len() as u64);
+            return Ok(head.len() as u64);
+        }
+    }
+    let src = &mut head.as_slice().chain(src);
     let part = part_path(dest);
     let result = (|| -> Result<u64> {
         let mut f = File::create(&part).with_context(|| tf!("не удалось создать {}", "could not create {}", part.display()))?;

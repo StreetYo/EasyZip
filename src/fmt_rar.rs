@@ -6,11 +6,12 @@
 //! UnRAR открывает тома с разрешением на совместную запись, поэтому это можно делать прямо
 //! во время распаковки. Заголовки остаются на месте, и архив продолжает открываться.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,7 +20,7 @@ use sha2::{Digest, Sha256};
 use unrar::error::{Code, UnrarError};
 
 use crate::util::{self, Unit};
-use crate::{Analysis, Ctx, EzError, Job, Mode, Plan, RunOptions, Settings, finish_analysis, remove_archive, space, state};
+use crate::{Analysis, Ctx, EzError, Job, Mode, Plan, RunOptions, Settings, finish_analysis, remove_archive, space, state, workers};
 
 const MAGIC: &str = "EASYZIP-RAR 1";
 const RAR5_SIG: &[u8] = b"Rar!\x1a\x07\x01\x00";
@@ -30,6 +31,8 @@ const SFX_SCAN: u64 = 4 << 20;
 const FLUSH_BYTES: u64 = 64 << 20;
 /// …или стольких файлов.
 const FLUSH_FILES: usize = 256;
+/// За распаковкой файла больше этого следим по ходу дела; меньший готов почти сразу.
+const WATCH_FROM: u64 = 8 << 20;
 const SPARSE_UNIT: u64 = 64 << 10;
 
 /// Запись архива по нашему разбору заголовков.
@@ -57,6 +60,8 @@ struct Parsed {
     version: u8,
     solid: bool,
     headers_encrypted: bool,
+    /// Самый большой словарь: столько памяти нужно распаковщику.
+    dict: u64,
 }
 
 /// Смещение и версия (4 или 5) подписи RAR в начале файла (с учётом SFX-заглушки).
@@ -173,6 +178,7 @@ fn parse_rar5_volume(path: &Path, vi: usize, start: u64, p: &mut Parsed) -> Resu
                     String::from_utf8_lossy(hdr.get(k..k + nlen).context(t!("повреждён заголовок RAR", "the RAR header is damaged"))?)
                         .into_owned();
                 p.solid |= comp & 0x40 != 0;
+                p.dict = p.dict.max(0x20000 << ((comp >> 10) & 0x1f));
                 let encrypted = extra_size > 0 && extra_types(&hdr[hsize - extra_size..])?.contains(&1);
                 let item = Item {
                     name,
@@ -483,6 +489,9 @@ pub struct RarJob {
     dir_paths: Vec<PathBuf>,
     done: HashSet<usize>,
     solid: bool,
+    /// Читать архив можно только одному читателю.
+    one_reader: bool,
+    dict: u64,
     /// Смещения данных известны и совпадают с UnRAR — можно освобождать место.
     offsets_ok: bool,
 }
@@ -709,6 +718,11 @@ pub fn analyze(path: &Path, settings: &Settings, _ctx: &Ctx) -> Result<Box<dyn J
         dir_paths,
         done,
         solid: parsed.solid,
+        // Заголовки зашифрованы — словарь неизвестен: считаем с запасом.
+        dict: if parsed.headers_encrypted { 1 << 30 } else { parsed.dict },
+        // Таблицы распаковщика RAR4 в библиотеке UnRAR общие и заполняются при первом
+        // использовании: двум читателям сразу нельзя.
+        one_reader: parsed.solid || parsed.version != 5,
         offsets_ok,
     }))
 }
@@ -781,24 +795,41 @@ impl RarJob {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let part = util::part_path(path);
-        let _ = fs::remove_file(&part);
+        // Новый мелкий файл — сразу под своим именем: он готов почти мгновенно, а при ошибке удаляется.
+        let direct = !durable && size <= util::SMALL as u64 && fs::symlink_metadata(path).is_err();
+        let part = if direct { path.to_path_buf() } else { util::part_path(path) };
+        if !direct {
+            let _ = fs::remove_file(&part);
+        }
         ctx.progress.set_current(name);
-        let base = ctx.progress.done();
         let stop = AtomicBool::new(false);
-        let result = std::thread::scope(|s| {
-            s.spawn(|| {
-                while !stop.load(Ordering::Relaxed) {
-                    if let Ok(m) = fs::metadata(&part) {
-                        ctx.progress.set_done(base + m.len().min(size));
+        // Сколько байт этого файла уже учтено в общем ходе работы (файлы могут идти параллельно).
+        let counted = AtomicU64::new(0);
+        let count_to = |now: u64| {
+            let before = counted.fetch_max(now, Ordering::Relaxed);
+            ctx.progress.add(now.saturating_sub(before));
+        };
+        let extract = || header.extract_to(ffi_path(&part));
+        // За тем, как растёт большой файл, следит отдельный поток: UnRAR пишет его сам.
+        let result = if size <= WATCH_FROM {
+            extract()
+        } else {
+            std::thread::scope(|s| {
+                let watcher = s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Ok(m) = fs::metadata(&part) {
+                            count_to(m.len().min(size));
+                        }
+                        std::thread::park_timeout(Duration::from_millis(250));
                     }
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            });
-            let r = header.extract_to(ffi_path(&part));
-            stop.store(true, Ordering::Relaxed);
-            r
-        });
+                });
+                let r = extract();
+                stop.store(true, Ordering::Relaxed);
+                // Разбудить сразу: иначе каждый файл стоил бы четверть секунды.
+                watcher.thread().unpark();
+                r
+            })
+        };
         let cursor = match result {
             Ok(c) => c,
             Err(e) => {
@@ -814,7 +845,7 @@ impl RarJob {
         if durable {
             sync_path(&part)?;
         }
-        if fs::rename(&part, path).is_err() {
+        if !direct && fs::rename(&part, path).is_err() {
             // Целевой файл мог остаться «только для чтения» с прошлой попытки.
             if let Ok(m) = fs::metadata(path) {
                 let mut perm = m.permissions();
@@ -824,18 +855,92 @@ impl RarJob {
             }
             fs::rename(&part, path).with_context(|| tf!("не удалось записать {}", "could not write {}", path.display()))?;
         }
-        ctx.progress.set_done(base + size);
+        count_to(size);
         Ok(cursor)
     }
 }
 
 impl RarJob {
-    /// Один проход UnRAR по архиву. Возвращает, сколько файлов встретилось.
+    /// Извлечь файлы, не трогая архив: `targets[i]` — куда положить запись `i` (`None` — не нужна).
+    ///
+    /// В обычном архиве файлы независимы: несколько читателей идут по нему одновременно, и каждый
+    /// берёт первый ещё не занятый файл. «Сплошной» и старый (RAR4) читает только один.
+    fn extract_all(&self, mut targets: Vec<Option<PathBuf>>, dest: &Path, password: Option<&str>, ctx: &Ctx) -> Result<()> {
+        // Две записи с одним путём: остаётся последняя, как при распаковке по порядку.
+        let mut last = HashMap::new();
+        for i in 0..targets.len() {
+            if let Some(old) = targets[i].as_deref().and_then(|p| last.insert(util::path_key(p), i)) {
+                targets[old] = None;
+            }
+        }
+        let Some(end) = targets.iter().rposition(Option::is_some) else { return Ok(()) };
+        let left = AtomicUsize::new(last.len());
+        let taken: Vec<AtomicBool> = targets.iter().map(|_| AtomicBool::new(false)).collect();
+        let first = ffi_path(&self.vols[0]);
+        let pw = password.map(space::ansi_bytes);
+        let fit = (space::free_memory() / 2 / self.dict.max(1 << 20)).max(1) as usize;
+        let readers = if self.one_reader { 1 } else { workers::count(&self.vols[0], dest).min(fit).min(last.len()) };
+        workers::each(
+            readers,
+            readers,
+            ctx,
+            || Ok(()),
+            |_, _, ctx| {
+                // UnRAR при открытии трогает общее состояние библиотеки — открываем по одному.
+                static OPENING: Mutex<()> = Mutex::new(());
+                let opening = OPENING.lock().unwrap();
+                let mut cursor = open_archive(&first, &pw).open_for_processing().map_err(rar_err)?;
+                let mut next = cursor.read_header().map_err(rar_err)?;
+                drop(opening);
+                let mut idx = 0usize;
+                while let Some(header) = next {
+                    // После пропуска файла, разбитого между томами, UnRAR отдаёт заголовок его
+                    // продолжения в следующем томе — это не новая запись, пропускаем.
+                    if header.entry().is_split_before() {
+                        cursor = header.skip().map_err(rar_err)?;
+                        next = cursor.read_header().map_err(rar_err)?;
+                        continue;
+                    }
+                    let i = idx;
+                    idx += 1;
+                    if i > end || left.load(Ordering::Relaxed) == 0 {
+                        return Ok(());
+                    }
+                    ctx.check()?;
+                    let it = &self.items[i];
+                    if header.entry().filename.to_string_lossy().replace('\\', "/") != it.name {
+                        bail!(t!(
+                            "архив изменился после открытия — откройте его заново",
+                            "the archive changed after it was opened: open it again"
+                        ));
+                    }
+                    cursor = match &targets[i] {
+                        Some(p) if !taken[i].swap(true, Ordering::Relaxed) => {
+                            left.fetch_sub(1, Ordering::Relaxed);
+                            self.extract_one(header, &it.name, it.size, p, false, ctx)?
+                        }
+                        _ => header.skip().map_err(rar_err)?,
+                    };
+                    next = cursor.read_header().map_err(rar_err)?;
+                }
+                Ok(())
+            },
+        )?;
+        // Архив кончился раньше, чем обещал анализ.
+        if left.load(Ordering::Relaxed) > 0 {
+            bail!(t!(
+                "архив изменился после открытия — откройте его заново",
+                "the archive changed after it was opened: open it again"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Один проход UnRAR по архиву с освобождением места по ходу. Возвращает, сколько файлов встретилось.
     /// Архив закрывается при выходе (в том числе по ошибке).
     fn process(
         &mut self,
         mut cursor: unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>,
-        freeing: bool,
         stream: bool,
         pending: &mut Vec<usize>,
         ctx: &Ctx,
@@ -869,7 +974,7 @@ impl RarJob {
             let rec = &self.files[fi];
             if self.done.contains(&fi) || rec.skip || rec.path.is_none() {
                 cursor = header.skip().map_err(rar_err)?;
-                if freeing && self.done.insert(fi) {
+                if self.done.insert(fi) {
                     pending.push(fi);
                 }
                 continue;
@@ -878,15 +983,13 @@ impl RarJob {
                 return Err(EzError::Cancelled.into());
             }
             let path = rec.path.clone().expect("path");
-            cursor = self.extract_one(header, &rec.name, rec.size, &path, freeing, ctx)?;
-            if freeing {
-                self.done.insert(fi);
-                pending.push(fi);
-                pending_bytes += self.files[fi].packed;
-                if pending_bytes >= FLUSH_BYTES || pending.len() >= FLUSH_FILES {
-                    self.flush(pending, stream, ctx)?;
-                    pending_bytes = 0;
-                }
+            cursor = self.extract_one(header, &rec.name, rec.size, &path, true, ctx)?;
+            self.done.insert(fi);
+            pending.push(fi);
+            pending_bytes += self.files[fi].packed;
+            if pending_bytes >= FLUSH_BYTES || pending.len() >= FLUSH_FILES {
+                self.flush(pending, stream, ctx)?;
+                pending_bytes = 0;
             }
         }
         Ok(file_idx)
@@ -1014,40 +1117,12 @@ impl Job for RarJob {
                 targets[i] = Some(p);
             }
         }
-        let mut out = Vec::new();
-        let Some(last) = targets.iter().rposition(Option::is_some) else { return Ok(out) };
         if need_password && password.is_none() {
             return Err(EzError::NeedPassword.into());
         }
         ctx.progress.reset(total);
-        let first = ffi_path(&self.vols[0]);
-        let pw = password.map(space::ansi_bytes);
-        let mut cursor = open_archive(&first, &pw).open_for_processing().map_err(rar_err)?;
-        let mut idx = 0usize;
-        while idx <= last {
-            let Some(header) = cursor.read_header().map_err(rar_err)? else { break };
-            if header.entry().is_split_before() {
-                cursor = header.skip().map_err(rar_err)?;
-                continue;
-            }
-            let i = idx;
-            idx += 1;
-            let it = &self.items[i];
-            if header.entry().filename.to_string_lossy().replace('\\', "/") != it.name {
-                bail!(t!(
-                    "архив изменился после открытия — откройте его заново",
-                    "the archive changed after it was opened: open it again"
-                ));
-            }
-            match &targets[i] {
-                Some(p) => {
-                    ctx.check()?;
-                    cursor = self.extract_one(header, &it.name, it.size, p, false, ctx)?;
-                    out.push(p.clone());
-                }
-                None => cursor = header.skip().map_err(rar_err)?,
-            }
-        }
+        let out = targets.iter().flatten().cloned().collect();
+        self.extract_all(targets, dest, password, ctx)?;
         Ok(out)
     }
 
@@ -1096,22 +1171,26 @@ impl Job for RarJob {
             for i in already {
                 self.release(i, ctx)?;
             }
-        }
-        let first = ffi_path(&self.vols[0]);
-        let pw = o.password.as_deref().map(space::ansi_bytes);
-        let cursor = open_archive(&first, &pw).open_for_processing().map_err(rar_err)?;
-        let mut pending: Vec<usize> = Vec::new();
-        let outcome = self.process(cursor, freeing, stream, &mut pending, ctx);
-        if freeing {
+            let first = ffi_path(&self.vols[0]);
+            let pw = o.password.as_deref().map(space::ansi_bytes);
+            let cursor = open_archive(&first, &pw).open_for_processing().map_err(rar_err)?;
+            let mut pending: Vec<usize> = Vec::new();
+            let outcome = self.process(cursor, stream, &mut pending, ctx);
             self.flush(&mut pending, stream, ctx)?;
-        }
-        let file_count = outcome?;
-        if file_count != self.files.len() {
-            bail!(tf!(
-                "UnRAR показал меньше файлов, чем при анализе ({file_count} из {})",
-                "UnRAR reported fewer files than during analysis ({file_count} of {})",
-                self.files.len()
-            ));
+            let file_count = outcome?;
+            if file_count != self.files.len() {
+                bail!(tf!(
+                    "UnRAR показал меньше файлов, чем при анализе ({file_count} из {})",
+                    "UnRAR reported fewer files than during analysis ({file_count} of {})",
+                    self.files.len()
+                ));
+            }
+        } else {
+            let mut targets = vec![None; self.items.len()];
+            for f in self.files.iter().filter(|f| !f.skip) {
+                targets[f.item] = f.path.clone();
+            }
+            self.extract_all(targets, &self.a.dest, o.password.as_deref(), ctx)?;
         }
         for d in &self.dir_paths {
             let _ = fs::create_dir_all(d);

@@ -772,7 +772,8 @@ fn with_progress<T>(ctx: &Ctx, dest: Option<PathBuf>, f: impl FnOnce() -> T) -> 
             let mut last = Instant::now() - Duration::from_secs(60);
             let mut err = std::io::stderr();
             while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(200));
+                // Не sleep: когда работа закончится, ждать будет нечего.
+                std::thread::park_timeout(Duration::from_millis(200));
                 let interval = if tty { Duration::from_millis(500) } else { Duration::from_secs(10) };
                 if last.elapsed() < interval {
                     continue;
@@ -811,6 +812,7 @@ fn with_progress<T>(ctx: &Ctx, dest: Option<PathBuf>, f: impl FnOnce() -> T) -> 
     };
     let r = f();
     stop.store(true, Ordering::Relaxed);
+    printer.thread().unpark();
     let _ = printer.join();
     r
 }

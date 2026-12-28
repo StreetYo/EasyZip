@@ -15,7 +15,7 @@ use zip::{CompressionMethod, ZipArchive};
 
 use crate::util::{self, Unit};
 use crate::view::ArchiveFile;
-use crate::{Analysis, Ctx, EzError, Job, Mode, Plan, RunOptions, Settings, finish_analysis, remove_archive, space, state};
+use crate::{Analysis, Ctx, EzError, Job, Mode, Plan, RunOptions, Settings, finish_analysis, remove_archive, space, state, workers};
 
 const MAGIC: &str = "EASYZIP-STATE 1";
 
@@ -313,16 +313,39 @@ impl ZipJob {
         Ok(())
     }
 
-    fn run_normal(&mut self, o: &RunOptions, ctx: &Ctx) -> Result<()> {
-        let af = ArchiveFile::open(&self.archive, false, self.tail_start, self.tail.clone())?;
-        let mut za = ZipArchive::new(af.reader()).map_err(zip_err)?;
-        fs::create_dir_all(&self.a.dest)?;
-        for e in self.entries.iter().rev() {
-            ctx.check()?;
-            extract_entry(&mut za, e, o.password.as_deref(), false, ctx)?;
+    /// Извлечь выбранное, не трогая архив: файлы независимы, и каждый поток берёт свой.
+    fn extract_all(&self, picked: Vec<(&Entry, PathBuf)>, dest: &Path, password: Option<&str>, ctx: &Ctx) -> Result<()> {
+        let mut last = std::collections::HashMap::new();
+        for (i, (e, p)) in picked.iter().enumerate() {
+            if e.is_dir {
+                fs::create_dir_all(p)?;
+            } else {
+                // Две записи с одним путём: остаётся последняя, как при распаковке по порядку.
+                last.insert(util::path_key(p), i);
+            }
         }
-        drop(za);
-        drop(af);
+        let mut order: Vec<usize> = last.into_values().collect();
+        // Сначала большие файлы: иначе в конце все ждали бы один поток. Мелкие — как в архиве.
+        order.sort_by_key(|&i| (std::cmp::Reverse(picked[i].0.size >> 23), i));
+        let af = ArchiveFile::open(&self.archive, false, self.tail_start, self.tail.clone())?;
+        let za = ZipArchive::new(af.reader()).map_err(zip_err)?;
+        let threads = workers::count(&self.archive, dest);
+        workers::each(
+            threads,
+            order.len(),
+            ctx,
+            || Ok(za.clone()),
+            |za, k, ctx| {
+                let (e, p) = &picked[order[k]];
+                extract_entry_to(za, e, p, password, false, ctx)
+            },
+        )
+    }
+
+    fn run_normal(&mut self, o: &RunOptions, ctx: &Ctx) -> Result<()> {
+        fs::create_dir_all(&self.a.dest)?;
+        let picked = self.entries.iter().rev().filter(|e| !e.skip).filter_map(|e| e.path.clone().map(|p| (e, p))).collect();
+        self.extract_all(picked, &self.a.dest, o.password.as_deref(), ctx)?;
         if !o.keep_archive {
             remove_archive(&[self.archive.clone()], None, ctx);
         }
@@ -389,18 +412,8 @@ impl Job for ZipJob {
         let picked: Vec<(&Entry, PathBuf)> =
             self.entries.iter().rev().filter(|e| !e.done).filter_map(|e| sel.dest_path(&e.name, dest).map(|p| (e, p))).collect();
         ctx.progress.reset(picked.iter().filter(|(e, _)| !e.is_dir).map(|(e, _)| e.size).sum());
-        let af = ArchiveFile::open(&self.archive, false, self.tail_start, self.tail.clone())?;
-        let mut za = ZipArchive::new(af.reader()).map_err(zip_err)?;
-        let mut out = Vec::new();
-        for (e, p) in picked {
-            ctx.check()?;
-            if e.is_dir {
-                fs::create_dir_all(&p)?;
-            } else {
-                extract_entry_to(&mut za, e, &p, password, false, ctx)?;
-                out.push(p);
-            }
-        }
+        let out = picked.iter().filter(|(e, _)| !e.is_dir).map(|(_, p)| p.clone()).collect();
+        self.extract_all(picked, dest, password, ctx)?;
         Ok(out)
     }
 

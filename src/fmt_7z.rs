@@ -15,7 +15,7 @@ use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Error as SzError, Passwo
 
 use crate::util::{self, Unit};
 use crate::view::{ArchiveFile, SplicedReader};
-use crate::{Analysis, Ctx, EzError, Job, Mode, Plan, RunOptions, Settings, finish_analysis, remove_archive, state};
+use crate::{Analysis, Ctx, EzError, Job, Mode, Plan, RunOptions, Settings, finish_analysis, remove_archive, space, state, workers};
 
 const MAGIC: &str = "EASYZIP-7Z 1";
 
@@ -292,16 +292,25 @@ fn stop_after(archive: &Archive, block: usize, wanted: &[bool]) -> Option<usize>
     last.filter(|_| last != end)
 }
 
+/// Записать файл: данные, путь, время изменения, размер.
+type WriteFile<'a> = dyn Fn(&mut dyn Read, &Path, Option<SystemTime>, u64) -> Result<()> + 'a;
+
+/// Сколько ядер отдать распаковщику одного блока.
+fn cpus() -> u32 {
+    std::thread::available_parallelism().map_or(1, |n| n.get()) as u32
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decode_block<R: Read + Seek>(
     archive: &Archive,
     block: usize,
     pw: &Password,
     reader: &mut R,
     t: &Targets,
-    durable: bool,
+    threads: u32,
+    write: &WriteFile,
     ctx: &Ctx,
 ) -> Result<()> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
     let base = archive.files.as_ptr() as usize;
     let size = std::mem::size_of::<ArchiveEntry>();
     let stop = if t.partial { stop_after(archive, block, &t.write) } else { None };
@@ -317,7 +326,7 @@ fn decode_block<R: Read + Seek>(
             if entry.has_stream && !entry.is_directory && t.write.get(idx) == Some(&true) {
                 if let Some(p) = &t.paths[idx] {
                     ctx.progress.set_current(&entry.name);
-                    if let Err(e) = util::write_file(data, p, t.mtimes[idx], durable, ctx) {
+                    if let Err(e) = write(data, p, t.mtimes[idx], entry.size) {
                         failure = Some(if crate::error_kind(&e).is_some() {
                             e
                         } else {
@@ -347,6 +356,41 @@ fn decode_block<R: Read + Seek>(
         Ok(_) => bail!(t!("распаковка блока прервана", "unpacking of the block was interrupted")),
         Err(e) => Err(sz_err(e)),
     }
+}
+
+/// Распаковать блоки, не трогая архив. Блоки независимы: если их много, каждый поток берёт свой;
+/// если один — несколько потоков пишут мелкие файлы, пока он распаковывается.
+fn decode_blocks(job: &SevenZJob, blocks: &[usize], pw: &Password, t: &Targets, dest: &Path, ctx: &Ctx) -> Result<()> {
+    let af = ArchiveFile::open(&job.path, false, job.tail_start, job.tail.clone())?;
+    let threads = workers::count(&job.path, dest);
+    // Словарь распаковщика не больше самого блока (и практически никогда — гигабайта).
+    let biggest = blocks.iter().map(|&b| job.archive.blocks[b].get_unpack_size()).max().unwrap_or(0);
+    let fit = (space::free_memory() / 2 / biggest.clamp(1 << 20, 1 << 30)).max(1);
+    let parallel = threads.min(blocks.len()).min(fit as usize);
+    if parallel < 2 {
+        let mut reader = buffered(&af);
+        return workers::with_writers(threads, ctx, |out| {
+            blocks.iter().try_for_each(|&b| {
+                ctx.check()?;
+                let write = |data: &mut dyn Read, p: &Path, m, size| out.write(data, p, m, size, ctx);
+                decode_block(&job.archive, b, pw, &mut reader, t, cpus(), &write, ctx)
+            })
+        });
+    }
+    // Сначала большие: иначе в конце все ждали бы один поток.
+    let mut order = blocks.to_vec();
+    order.sort_by_key(|&b| std::cmp::Reverse(job.archive.blocks[b].get_unpack_size() >> 23));
+    let each = (cpus() / parallel as u32).max(1);
+    workers::each(
+        parallel,
+        order.len(),
+        ctx,
+        || Ok(buffered(&af)),
+        |reader, k, ctx| {
+            let write = |data: &mut dyn Read, p: &Path, m, _| util::write_file(data, p, m, false, ctx).map(|_| ());
+            decode_block(&job.archive, order[k], pw, reader, t, each, &write, ctx)
+        },
+    )
 }
 
 impl SevenZJob {
@@ -426,7 +470,7 @@ impl Job for SevenZJob {
         let pw = self::password(pw_text.as_deref());
         let af = ArchiveFile::open(&self.path, false, self.tail_start, self.tail.clone())?;
         let mut reader = buffered(&af);
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
+        let threads = cpus();
         let base = self.archive.files.as_ptr() as usize;
         let size = std::mem::size_of::<ArchiveEntry>();
         for b in blocks {
@@ -510,12 +554,16 @@ impl Job for SevenZJob {
         }
         let pw = self::password(pw_text.as_deref());
         ctx.progress.reset(total);
-        let af = ArchiveFile::open(&self.path, false, self.tail_start, self.tail.clone())?;
-        let mut reader = buffered(&af);
-        for b in blocks {
-            ctx.check()?;
-            decode_block(&self.archive, b, &pw, &mut reader, &t, false, ctx)?;
+        // Два файла с одним путём в разных блоках: пишется последний, как при распаковке по порядку.
+        let mut last = HashMap::new();
+        for (i, p) in t.paths.iter().enumerate() {
+            if let Some(p) = p {
+                if let Some(old) = last.insert(util::path_key(p), i) {
+                    t.write[old] = false;
+                }
+            }
         }
+        decode_blocks(self, &blocks.into_iter().collect::<Vec<_>>(), &pw, &t, dest, ctx)?;
         Ok(out)
     }
 
@@ -542,7 +590,9 @@ impl Job for SevenZJob {
                 let mut reader = buffered(&af);
                 for blk in self.blocks.iter_mut().filter(|b| !b.done) {
                     ctx.check()?;
-                    decode_block(&self.archive, blk.index, &pw, &mut reader, &self.targets, true, ctx)?;
+                    // Файлы блока должны лечь на диск до того, как его кусок архива исчезнет.
+                    let write = |data: &mut dyn Read, p: &Path, m, _| util::write_file(data, p, m, true, ctx).map(|_| ());
+                    decode_block(&self.archive, blk.index, &pw, &mut reader, &self.targets, cpus(), &write, ctx)?;
                     if !self.resumed {
                         // Состояние нужно только с момента первого изменения архива.
                         let meta = json!({
@@ -563,12 +613,8 @@ impl Job for SevenZJob {
             }
             Mode::Normal => {
                 self.create_empty(ctx)?;
-                let mut reader = BufReader::new(File::open(&self.path)?);
-                for blk in self.blocks.iter().rev() {
-                    ctx.check()?;
-                    decode_block(&self.archive, blk.index, &pw, &mut reader, &self.targets, false, ctx)?;
-                }
-                drop(reader);
+                let blocks: Vec<usize> = self.blocks.iter().rev().map(|b| b.index).collect();
+                decode_blocks(self, &blocks, &pw, &self.targets, &self.a.dest, ctx)?;
                 if !o.keep_archive {
                     remove_archive(&[self.path.clone()], None, ctx);
                 }

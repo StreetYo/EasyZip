@@ -66,7 +66,7 @@ Without a window (for scripts and AI agents): `EasyZip-Setup-<version>.exe /S` i
 removes. Options: `--dir FOLDER`, `--no-desktop`, `--no-start-menu`, `--no-default`, `--no-path`; the full list is
 in `/?`. Exit codes: 0: done, 1: error, 2: wrong options, 3: EasyZip is running, 4: not installed, 5: a newer version
 is installed (use `--allow-downgrade` to go back). PowerShell does not wait for programs with a window, so use
-`Start-Process .\EasyZip-Setup-0.4.2.exe -ArgumentList '/S' -Wait`.
+`Start-Process .\EasyZip-Setup-0.4.3.exe -ArgumentList '/S' -Wait`.
 
 ## The file manager
 
@@ -97,6 +97,8 @@ It works like File Explorer and 7-Zip File Manager at once:
 - **Dragging** works from the window to File Explorer, the desktop, a browser and so on, and between the panes. Dragging
   to the other pane **moves** files (copies with Ctrl); from an archive it extracts them right into that folder; into an
   open archive it adds them, and the original files stay.
+- **Files that are already there**: when you extract into a folder that already has files with the same names, EasyZip asks
+  whether to replace them, skip them or cancel.
 
 Dragging from an archive to File Explorer goes **as a stream**: EasyZip hands over “virtual” files, as mail programs do
 with attachments, and File Explorer writes the data straight to the folder where you dropped them, without a temporary
@@ -215,6 +217,9 @@ RAR. The whole stream is checked first (checksums), so a damaged archive will no
   the data of each file is, and after each portion of finished files it punches holes in the volumes (NTFS sparse
   files). The headers stay, so the archive can still be opened.
 - **Compressed streams**: holes are punched in the part of the archive that has been read, with a small delay.
+- **Speed**: when the archive is kept (normal unpacking, “Extract”), several files are unpacked at once: files in ZIP, TAR
+  and RAR5, blocks in 7z. Solid RAR and old RAR4 archives are read one file at a time. On hard disks, flash drives and
+  network folders EasyZip also works one file at a time, because jumping between files would only slow them down.
 - **Adding**: in ZIP, 7z and TAR only the “tail” of the archive is overwritten, that is, the directory or the closing
   zeros. The old tail is saved to `<archive>.easyzip-undo` first; the finished archive is read again, and only then is
   that file deleted. When an archive is written anew, it replaces the old one at the very end. Old 7z blocks and ZIP
@@ -247,7 +252,7 @@ For installed copies to see the new version, create a GitHub release tagged `v<v
 the same name:
 
 ```powershell
-gh release create v0.4.2 dist\EasyZip-Setup-0.4.2.exe --title "EasyZip 0.4.2" --notes "What is new"
+gh release create v0.4.3 dist\EasyZip-Setup-0.4.3.exe --title "EasyZip 0.4.3" --notes "What is new"
 ```
 
 The texts are stored in the code in pairs: `t!("Открыть", "Open")`, or `tf!(…)` with substitutions (see `src/lang.rs`).

@@ -21,6 +21,7 @@ pub mod space;
 pub mod state;
 pub mod util;
 pub mod view;
+mod workers;
 
 pub mod add;
 
@@ -268,6 +269,8 @@ impl Progress {
 pub struct Ctx {
     pub cancel: Arc<AtomicBool>,
     pub progress: Arc<Progress>,
+    /// Соседний поток наткнулся на ошибку — продолжать незачем.
+    stop: Arc<AtomicBool>,
 }
 
 impl Ctx {
@@ -275,7 +278,14 @@ impl Ctx {
         Self::default()
     }
     pub fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.cancel.load(Ordering::Relaxed) || self.stop.load(Ordering::Relaxed)
+    }
+    /// То же задание, разделённое на потоки: остановить их можно, не отменяя всё.
+    pub(crate) fn child(&self) -> Self {
+        Self { stop: Default::default(), ..self.clone() }
+    }
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
     pub fn check(&self) -> Result<()> {
         if self.cancelled() {

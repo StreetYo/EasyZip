@@ -199,6 +199,20 @@ struct Task {
     opening: bool,
 }
 
+/// Какие из выбранных файлов уже есть в папке `dest` (пути относительно неё).
+fn already_there(job: &dyn Job, sel: &Selection, dest: &Path) -> Vec<String> {
+    // Папок гораздо меньше, чем файлов: в тех, которых на диске нет, файлы можно не искать.
+    let mut dirs: HashMap<PathBuf, bool> = HashMap::new();
+    let there = |rel: &str, dirs: &mut HashMap<PathBuf, bool>| {
+        let mut p = dest.to_path_buf();
+        p.extend(easyzip::util::safe_parts(rel));
+        let Some(dir) = p.parent() else { return false };
+        *dirs.entry(dir.to_path_buf()).or_insert_with_key(|d| d.is_dir()) && p.exists()
+    };
+    let files = job.stream_plan(sel).into_iter().filter(|i| !i.is_dir);
+    files.filter(|i| there(&i.rel, &mut dirs)).map(|i| i.rel).collect()
+}
+
 /// Окно Windows «Куда извлечь».
 fn pick_folder(near: Option<&Path>) -> Option<PathBuf> {
     #[cfg(debug_assertions)]
@@ -735,6 +749,19 @@ impl App {
         });
     }
 
+    /// Извлечь в папку пользователя. Если такие файлы там уже есть — сначала спросить, что с ними делать.
+    fn extract_to(&mut self, sel: Selection, dest: PathBuf, ctx: &egui::Context) {
+        // Занятый архив (`job` нет) сообщит о себе в `extract`.
+        let names = self.p().session.as_ref().and_then(|s| s.job.as_ref()).map(|j| already_there(j.as_ref(), &sel, &dest));
+        match names {
+            Some(names) if !names.is_empty() => {
+                let (tab, pane) = (self.tab_id(), self.active);
+                self.exists.push(pack::ExistsPrompt { tab, pane, names, what: pack::Clash::Extract { sel, dest } });
+            }
+            _ => self.extract(sel, dest.clone(), Then::Report(dest), ctx),
+        }
+    }
+
     fn extract(&mut self, sel: Selection, dest: PathBuf, then: Then, ctx: &egui::Context) {
         let pane = self.active;
         let Some(session) = self.pm().session.as_mut() else { return };
@@ -1033,7 +1060,7 @@ impl App {
                             }
                         }
                         Then::Report(dir) => {
-                            let text = tf!(
+                            let mut text = tf!(
                                 "Извлечено {} в {}",
                                 "Extracted {} to {}",
                                 easyzip::util::plural(
@@ -1044,6 +1071,9 @@ impl App {
                                 ),
                                 dir.display()
                             );
+                            if !sel.skip.is_empty() {
+                                text += &tf!(", пропущено: {}", ", skipped: {}", sel.skip.len());
+                            }
                             self.toast(GOOD, text, Some(dir));
                             self.refresh_folders(None, ctx);
                         }
@@ -1129,7 +1159,7 @@ impl App {
         } else {
             near
         };
-        self.extract(sel, dest.clone(), Then::Report(dest), ctx);
+        self.extract_to(sel, dest, ctx);
     }
 
     /// Копировать (или переместить) выделенное в папку соседней панели, как F5/F6 в 7-Zip.
@@ -1189,7 +1219,7 @@ impl App {
                     return;
                 }
                 if let Some(sel) = self.p().archive_selection() {
-                    self.extract(sel, dest.clone(), Then::Report(dest), ctx);
+                    self.extract_to(sel, dest, ctx);
                 }
             }
             Location::Computer => {}
@@ -1558,24 +1588,7 @@ impl App {
                 return self.toast(GOOD, text, None);
             }
         };
-        // Проводник спросил бы, что делать с файлами, которые в папке уже есть, — спросим и мы.
-        let Some(job) = self.p().session.as_ref().and_then(|s| s.job.as_ref()) else { return };
-        let taken: Vec<String> = job
-            .stream_plan(&sel)
-            .into_iter()
-            .filter(|i| !i.is_dir)
-            .filter(|i| {
-                let mut p = dest.clone();
-                p.extend(easyzip::util::safe_parts(&i.rel));
-                p.exists()
-            })
-            .map(|i| i.rel)
-            .collect();
-        if taken.is_empty() {
-            return self.extract(sel, dest.clone(), Then::Report(dest), ctx);
-        }
-        let (tab, pane) = (self.tab_id(), self.active);
-        self.exists.push(pack::ExistsPrompt { tab, pane, names: taken, what: pack::Clash::Extract { sel, dest } });
+        self.extract_to(sel, dest, ctx);
     }
 
     /// После «броска» вперёд выходит окно получателя — вернуть своё, чтобы пароль было видно.
@@ -1728,7 +1741,7 @@ impl App {
             }
             Location::Archive { .. } => {
                 let Some(sel) = self.panes[source].archive_selection() else { return };
-                self.in_pane(source, |app| app.extract(sel, dest.clone(), Then::Report(dest), ctx));
+                self.in_pane(source, |app| app.extract_to(sel, dest, ctx));
             }
             Location::Computer => {}
         }

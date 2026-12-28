@@ -1651,6 +1651,7 @@ pub(super) fn run_test_script(app: &mut App, ctx: &egui::Context) {
         "transfer" => app.act(Action::CopyToOther, ctx),
         "move" => app.act(Action::MoveToOther, ctx),
         "extract_here" => app.act(Action::ExtractHere, ctx),
+        "extract_to" => app.act(Action::ExtractTo, ctx),
         "extract_dialog" => app.act(Action::ExtractDialog, ctx),
         "dialog_start" => {
             if let Some(d) = &mut app.dialog {

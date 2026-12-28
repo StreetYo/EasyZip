@@ -4,26 +4,36 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Inner {
     file: File,
-    real_len: u64,
+    real_len: AtomicU64,
     tail_start: u64,
     tail: Arc<Vec<u8>>,
 }
 
-/// Общий доступ к обрезаемому архиву: можно читать через [`SplicedReader`] и обрезать.
+/// Общий доступ к обрезаемому архиву: можно читать через [`SplicedReader`] (сразу из нескольких
+/// потоков) и обрезать.
 #[derive(Clone)]
 pub struct ArchiveFile {
-    inner: Arc<Mutex<Inner>>,
+    inner: Arc<Inner>,
+}
+
+/// Прочитать с места `pos`, не трогая общую позицию файла.
+fn read_at(file: &File, buf: &mut [u8], pos: u64) -> io::Result<usize> {
+    #[cfg(windows)]
+    return std::os::windows::fs::FileExt::seek_read(file, buf, pos);
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_at(file, buf, pos);
 }
 
 impl ArchiveFile {
     pub fn open(path: &Path, writable: bool, tail_start: u64, tail: Arc<Vec<u8>>) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(writable).open(path)?;
-        let real_len = file.metadata()?.len();
-        Ok(Self { inner: Arc::new(Mutex::new(Inner { file, real_len, tail_start, tail })) })
+        let real_len = AtomicU64::new(file.metadata()?.len());
+        Ok(Self { inner: Arc::new(Inner { file, real_len, tail_start, tail }) })
     }
 
     pub fn reader(&self) -> SplicedReader {
@@ -31,22 +41,22 @@ impl ArchiveFile {
     }
 
     pub fn real_len(&self) -> u64 {
-        self.inner.lock().unwrap().real_len
+        self.inner.real_len.load(Ordering::Acquire)
     }
 
     /// Обрезает файл архива; возвращает, сколько байт освобождено.
     pub fn truncate(&self, len: u64) -> io::Result<u64> {
-        let mut g = self.inner.lock().unwrap();
-        if len >= g.real_len {
+        let real_len = self.real_len();
+        if len >= real_len {
             return Ok(0);
         }
-        g.file.set_len(len)?;
-        let freed = g.real_len - len;
-        g.real_len = len;
-        Ok(freed)
+        self.inner.file.set_len(len)?;
+        self.inner.real_len.store(len, Ordering::Release);
+        Ok(real_len - len)
     }
 }
 
+#[derive(Clone)]
 pub struct SplicedReader {
     af: ArchiveFile,
     pos: u64,
@@ -57,19 +67,19 @@ impl Read for SplicedReader {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut g = self.af.inner.lock().unwrap();
-        let logical = g.tail_start + g.tail.len() as u64;
+        let a = &*self.af.inner;
+        let real_len = self.af.real_len();
+        let logical = a.tail_start + a.tail.len() as u64;
         if self.pos >= logical {
             return Ok(0);
         }
-        let n = if self.pos < g.real_len {
-            let want = buf.len().min((g.real_len - self.pos) as usize);
-            g.file.seek(SeekFrom::Start(self.pos))?;
-            g.file.read(&mut buf[..want])?
-        } else if self.pos >= g.tail_start {
-            let i = (self.pos - g.tail_start) as usize;
-            let n = buf.len().min(g.tail.len() - i);
-            buf[..n].copy_from_slice(&g.tail[i..i + n]);
+        let n = if self.pos < real_len {
+            let want = buf.len().min((real_len - self.pos).min(usize::MAX as u64) as usize);
+            read_at(&a.file, &mut buf[..want], self.pos)?
+        } else if self.pos >= a.tail_start {
+            let i = (self.pos - a.tail_start) as usize;
+            let n = buf.len().min(a.tail.len() - i);
+            buf[..n].copy_from_slice(&a.tail[i..i + n]);
             n
         } else {
             return Err(io::Error::other(tf!(
@@ -85,10 +95,7 @@ impl Read for SplicedReader {
 
 impl Seek for SplicedReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let logical = {
-            let g = self.af.inner.lock().unwrap();
-            g.tail_start + g.tail.len() as u64
-        };
+        let logical = self.af.inner.tail_start + self.af.inner.tail.len() as u64;
         let new = match pos {
             SeekFrom::Start(p) => p as i128,
             SeekFrom::Current(d) => self.pos as i128 + d as i128,

@@ -4,7 +4,7 @@
 //! Сжатый поток читается только от начала к концу, поэтому для него есть потоковый режим:
 //! прочитанное «выбивается» из архива на ходу (продолжить после прерывания нельзя).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use tar::EntryType;
 use crate::punch::PunchReader;
 use crate::util::{self, Unit};
 use crate::view::ArchiveFile;
-use crate::{Analysis, Codec, Ctx, Job, Mode, Plan, RunOptions, Settings, finish_analysis, remove_archive, space, state};
+use crate::{Analysis, Codec, Ctx, Job, Mode, Plan, RunOptions, Settings, finish_analysis, remove_archive, space, state, workers};
 
 const TAR_MAGIC: &str = "EASYZIP-TAR 1";
 const STREAM_MAGIC: &str = "EASYZIP-STREAM 1";
@@ -283,6 +283,37 @@ impl TarJob {
         Ok(())
     }
 
+    /// Извлечь папки и файлы, не трогая архив: файлы независимы, и каждый поток берёт свой.
+    fn extract_all(&self, picked: &[(&Item, PathBuf)], dest: &Path, ctx: &Ctx) -> Result<()> {
+        let mut last = HashMap::new();
+        for (i, (it, p)) in picked.iter().enumerate() {
+            match it.k {
+                Kind::Dir => fs::create_dir_all(p)?,
+                // Несколько записей с одним путём — обычное дело для TAR: верна последняя.
+                Kind::File => drop(last.insert(util::path_key(p), i)),
+                _ => {}
+            }
+        }
+        let mut order: Vec<usize> = last.into_values().collect();
+        // Сначала большие файлы: иначе в конце все ждали бы один поток. Мелкие — как в архиве.
+        order.sort_by_key(|&i| (std::cmp::Reverse(picked[i].0.s >> 23), i));
+        let threads = workers::count(&self.path, dest);
+        workers::each(
+            threads,
+            order.len(),
+            ctx,
+            || Ok(File::open(&self.path)?),
+            |src, k, ctx| {
+                let (it, p) = &picked[order[k]];
+                ctx.progress.set_current(&it.n);
+                src.seek(SeekFrom::Start(it.d))?;
+                let mut data = (&*src).take(it.s);
+                util::write_file(&mut data, p, util::unix_time(it.m), false, ctx).map_err(|e| e.context(format!("«{}»", it.n)))?;
+                Ok(())
+            },
+        )
+    }
+
     fn make_links(&self, ctx: &Ctx) {
         for (i, it) in self.items.iter().enumerate() {
             if self.write[i] && matches!(it.k, Kind::Symlink | Kind::Hardlink) {
@@ -398,21 +429,13 @@ impl Job for TarJob {
             .filter_map(|it| sel.dest_path(&it.n, dest).map(|p| (it, p)))
             .collect();
         ctx.progress.reset(picked.iter().filter(|(it, _)| it.k == Kind::File).map(|(it, _)| it.s).sum());
-        let mut src = File::open(&self.path)?;
+        self.extract_all(&picked, dest, ctx)?;
         let mut out = Vec::new();
         let mut links = Vec::new();
         for (it, p) in picked {
-            ctx.check()?;
-            ctx.progress.set_current(&it.n);
             match it.k {
-                Kind::Dir => fs::create_dir_all(&p)?,
-                Kind::File => {
-                    src.seek(SeekFrom::Start(it.d))?;
-                    let mut data = (&src).take(it.s);
-                    util::write_file(&mut data, &p, util::unix_time(it.m), false, ctx)
-                        .map_err(|e| e.context(format!("«{}»", it.n)))?;
-                    out.push(p);
-                }
+                Kind::File => out.push(p),
+                Kind::Dir => {}
                 _ => links.push((it, p)),
             }
         }
@@ -460,12 +483,9 @@ impl Job for TarJob {
                 remove_archive(&[self.path.clone()], Some(&self.state_path), ctx);
             }
             Mode::Normal => {
-                let mut src = File::open(&self.path)?;
-                for i in 0..self.items.len() {
-                    ctx.check()?;
-                    self.extract(i, &mut src, false, ctx)?;
-                }
-                drop(src);
+                let picked = (0..self.items.len()).filter(|&i| self.write[i]);
+                let picked: Vec<(&Item, PathBuf)> = picked.filter_map(|i| Some((&self.items[i], self.paths[i].clone()?))).collect();
+                self.extract_all(&picked, &self.a.dest, ctx)?;
                 self.make_links(ctx);
                 if !o.keep_archive {
                     remove_archive(&[self.path.clone()], None, ctx);
@@ -484,7 +504,7 @@ impl Job for TarJob {
 // Сжатые потоки
 // ------------------------------------------------------------------------------------------
 
-pub(crate) fn decoder<'a, R: BufRead + 'a>(codec: Codec, r: R) -> Result<Box<dyn Read + 'a>> {
+pub(crate) fn decoder<'a, R: BufRead + Send + 'a>(codec: Codec, r: R) -> Result<Box<dyn Read + Send + 'a>> {
     Ok(match codec {
         Codec::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(r)),
         Codec::Bzip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(r)),
@@ -498,7 +518,7 @@ pub(crate) fn decoder<'a, R: BufRead + 'a>(codec: Codec, r: R) -> Result<Box<dyn
 }
 
 /// Читает начало распакованного потока, чтобы понять, tar ли внутри.
-fn peek<'a>(mut dec: Box<dyn Read + 'a>) -> Result<(bool, impl Read + 'a)> {
+fn peek<'a>(mut dec: Box<dyn Read + Send + 'a>) -> Result<(bool, impl Read + Send + 'a)> {
     let mut head = vec![0u8; 512];
     let mut n = 0;
     while n < head.len() {
@@ -735,25 +755,31 @@ impl Job for StreamJob {
             return Ok(out);
         }
         ctx.progress.reset(self.items.iter().filter(|it| it.k == Kind::File && sel.target(&it.n).is_some()).map(|it| it.s).sum());
-        let mut ar = tar::Archive::new(stream);
         let mut links = Vec::new();
-        for e in ar.entries()? {
-            ctx.check()?;
-            let mut e = e?;
-            let it = entry_item(&e)?;
-            let Some(p) = sel.dest_path(&it.n, dest) else { continue };
-            ctx.progress.set_current(&it.n);
-            match it.k {
-                Kind::Dir => fs::create_dir_all(&p)?,
-                Kind::File => {
-                    util::write_file(&mut e, &p, util::unix_time(it.m), false, ctx)
-                        .map_err(|err| err.context(format!("«{}»", it.n)))?;
-                    out.push(p);
+        workers::read_ahead(stream, |stream| {
+            workers::with_writers(workers::count(&self.path, dest), ctx, |files| {
+                let mut ar = tar::Archive::new(stream);
+                for e in ar.entries()? {
+                    ctx.check()?;
+                    let mut e = e?;
+                    let it = entry_item(&e)?;
+                    let Some(p) = sel.dest_path(&it.n, dest) else { continue };
+                    ctx.progress.set_current(&it.n);
+                    match it.k {
+                        Kind::Dir => fs::create_dir_all(&p)?,
+                        Kind::File => {
+                            files
+                                .write(&mut e, &p, util::unix_time(it.m), it.s, ctx)
+                                .map_err(|err| err.context(format!("«{}»", it.n)))?;
+                            out.push(p);
+                        }
+                        Kind::Symlink | Kind::Hardlink => links.push((it, p)),
+                        Kind::Other => {}
+                    }
                 }
-                Kind::Symlink | Kind::Hardlink => links.push((it, p)),
-                Kind::Other => {}
-            }
-        }
+                Ok(())
+            })
+        })?;
         for (it, p) in links {
             make_selected_link(&it, &p, sel, dest, ctx);
         }
@@ -784,28 +810,37 @@ impl Job for StreamJob {
         let reader = PunchReader::new(file, punch, ctx.progress.clone(), false);
         let (_, mut stream) = peek(decoder(self.codec, BufReader::with_capacity(1 << 20, reader))?)?;
         if self.is_tar {
-            let mut ar = tar::Archive::new(stream);
-            let mut seen = HashSet::new();
             let mut links = Vec::new();
-            for e in ar.entries()? {
-                ctx.check()?;
-                let mut e = e?;
-                let it = entry_item(&e)?;
-                let parts = util::safe_parts(&it.n);
-                let Some(p) = util::final_path(&self.a.dest, &parts, self.a.strip_root) else { continue };
-                ctx.progress.set_current(&it.n);
-                match it.k {
-                    Kind::Dir => fs::create_dir_all(&p)?,
-                    Kind::File => {
-                        seen.insert(util::path_key(&p));
-                        util::write_file(&mut e, &p, util::unix_time(it.m), punch, ctx)
-                            .map_err(|err| err.context(format!("«{}»", it.n)))?;
+            // Файлы архива, начиная с `stream`; каждый пишет `write`.
+            let mut unpack = |stream: &mut dyn Read, write: &dyn Fn(&mut dyn Read, &Path, &Item) -> Result<()>| -> Result<()> {
+                let mut ar = tar::Archive::new(stream);
+                for e in ar.entries()? {
+                    ctx.check()?;
+                    let mut e = e?;
+                    let it = entry_item(&e)?;
+                    let parts = util::safe_parts(&it.n);
+                    let Some(p) = util::final_path(&self.a.dest, &parts, self.a.strip_root) else { continue };
+                    ctx.progress.set_current(&it.n);
+                    match it.k {
+                        Kind::Dir => fs::create_dir_all(&p)?,
+                        Kind::File => write(&mut e, &p, &it).map_err(|err| err.context(format!("«{}»", it.n)))?,
+                        Kind::Symlink | Kind::Hardlink => links.push((it, p)),
+                        Kind::Other => {}
                     }
-                    Kind::Symlink | Kind::Hardlink => links.push((it, p)),
-                    Kind::Other => {}
                 }
+                io::copy(&mut ar.into_inner(), &mut io::sink())?;
+                Ok(())
+            };
+            if punch {
+                // Прочитанное исчезает из архива: каждый файл — на диск до чтения следующего.
+                unpack(&mut stream, &|data, p, it| util::write_file(data, p, util::unix_time(it.m), true, ctx).map(|_| ()))?;
+            } else {
+                workers::read_ahead(stream, |stream| {
+                    workers::with_writers(workers::count(&self.path, &self.a.dest), ctx, |files| {
+                        unpack(stream, &|data, p, it| files.write(data, p, util::unix_time(it.m), it.s, ctx))
+                    })
+                })?;
             }
-            io::copy(&mut ar.into_inner(), &mut io::sink())?;
             for (it, p) in links {
                 make_link(&it, &p, &self.a.dest, self.a.strip_root, ctx);
             }
