@@ -589,6 +589,7 @@ pub fn analyze(path: &Path, settings: &Settings, _ctx: &Ctx) -> Result<Box<dyn J
     }
 
     let mut a = Analysis {
+        solid: parsed.solid,
         archive: first.clone(),
         parts: vols.clone(),
         format: format!(

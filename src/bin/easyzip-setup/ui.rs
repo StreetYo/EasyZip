@@ -72,6 +72,11 @@ pub struct SetupApp {
 impl SetupApp {
     pub fn new(cc: &eframe::CreationContext<'_>, kind: Kind) -> Self {
         setup_fonts(&cc.egui_ctx);
+        if let Ok(raw_window_handle::RawWindowHandle::Win32(w)) =
+            raw_window_handle::HasWindowHandle::window_handle(cc).map(|h| h.as_raw())
+        {
+            easyzip::util::set_window_icon(w.hwnd.get());
+        }
         let installed = install::installed();
         let page = match (&kind, &installed) {
             (Kind::Install(_), Some(_)) => Page::Existing,
@@ -243,8 +248,8 @@ impl SetupApp {
         let tex = self
             .icon
             .get_or_insert_with(|| {
-                let (w, h, rgba) = icon_rgba();
-                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                let rgba = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba")); // 88×88, см. build.rs
+                let img = egui::ColorImage::from_rgba_unmultiplied([88, 88], rgba);
                 ui.ctx().load_texture("icon", img, egui::TextureOptions::LINEAR)
             })
             .id();
@@ -736,23 +741,4 @@ fn setup_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
-}
-
-/// Значок программы (тот же рисунок, что у окна EasyZip), 64×64.
-pub fn icon_rgba() -> (usize, usize, Vec<u8>) {
-    let (w, h) = (64usize, 64usize);
-    let mut rgba = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            if !(8..56).contains(&x) || !(6..58).contains(&y) {
-                continue;
-            }
-            let band = ((y - 6) / 13).min(3);
-            let shade = [[52, 120, 246, 255], [74, 140, 250, 255], [110, 165, 252, 255], [160, 196, 253, 160]][band];
-            let zip = (29..35).contains(&x) && (y / 3) % 2 == 0;
-            let i = (y * w + x) * 4;
-            rgba[i..i + 4].copy_from_slice(&if zip { [255, 255, 255, 230] } else { shade });
-        }
-    }
-    (w, h, rgba)
 }

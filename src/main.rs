@@ -48,7 +48,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([640.0, 420.0])
             .with_drag_and_drop(true)
             .with_transparent(true)
-            .with_icon(gui::icon()),
+            // Свой значок окну даёт App::new; здесь — чтобы не появился значок egui.
+            .with_icon(egui::IconData::default()),
         wgpu_options: graphics(),
         ..Default::default()
     };

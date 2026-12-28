@@ -1102,6 +1102,7 @@ fn cmd_extract(args: ExtractArgs, ctx: &Ctx) -> ExitCode {
     let sel = easyzip::Selection {
         paths: args.paths.iter().map(|p| easyzip::entry_path(p)).collect(),
         base: easyzip::entry_path(&args.base),
+        ..Default::default()
     };
     if let Some(dir) = &args.stream_to {
         let plan = job.stream_plan(&sel);

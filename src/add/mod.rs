@@ -476,7 +476,7 @@ fn verify_password(job: &mut dyn Job, password: Option<&str>, ctx: &Ctx) -> Resu
     if password.is_none_or(str::is_empty) {
         return Err(EzError::NeedPassword.into());
     }
-    let sel = crate::Selection { paths: vec![small.path], base: String::new() };
+    let sel = crate::Selection { paths: vec![small.path], base: String::new(), ..Default::default() };
     let quiet = Ctx { cancel: ctx.cancel.clone(), ..Default::default() };
     job.stream_selected(&sel, password, &quiet, &mut Nowhere).map_err(|e| match crate::error_kind(&e) {
         Some(EzError::Cancelled) => e,

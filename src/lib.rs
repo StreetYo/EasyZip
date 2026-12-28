@@ -131,6 +131,8 @@ pub struct Analysis {
     /// Текущий размер всех томов на диске.
     pub parts_size: u64,
     pub encrypted: bool,
+    /// Файлы сжаты вместе: чтобы прочитать один, надо распаковать всё, что перед ним.
+    pub solid: bool,
     /// Продолжение прерванной распаковки: (готово, всего) записей.
     pub resumed: Option<(u64, u64)>,
     /// Свободно на диске назначения.
@@ -330,6 +332,8 @@ pub struct Selection {
     /// Папка внутри архива, относительно которой строятся пути на диске (как в 7-Zip:
     /// выделенное в подпапке извлекается без её родителей).
     pub base: String,
+    /// Что из выбранного не трогать (пути относительно папки назначения).
+    pub skip: std::collections::HashSet<String>,
 }
 
 impl Selection {
@@ -341,7 +345,7 @@ impl Selection {
             return None;
         }
         let rel = if self.base.is_empty() { n } else { n.strip_prefix(&format!("{}/", self.base))?.to_string() };
-        (!rel.is_empty()).then_some(rel)
+        (!rel.is_empty() && !self.skip.contains(&rel)).then_some(rel)
     }
 
     /// Полный путь на диске для записи `name`.

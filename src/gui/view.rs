@@ -1223,6 +1223,10 @@ impl App {
                         t!("Неверный пароль, попробуйте ещё раз.", "Wrong password, please try again."),
                     );
                 }
+                if let Some((note, details)) = &p.note {
+                    ui.add(egui::Label::new(RichText::new(note).weak()).truncate()).on_hover_text(details);
+                    ui.add_space(4.0);
+                }
                 let field = egui::TextEdit::singleline(&mut p.text).password(true).desired_width(f32::INFINITY);
                 let resp =
                     ui.add(field.min_size(vec2(0.0, 32.0)).margin(egui::Margin::symmetric(10, 4)).align(egui::Align2::LEFT_CENTER));
@@ -1318,6 +1322,7 @@ impl App {
                 }
                 app.extract(sel, dest, then, ctx);
             }
+            Retry::Drop { sel, place } => app.check_drop_password(sel, place, pw, ctx),
             Retry::Add(mut req) => {
                 req.opts.password = Some(pw);
                 app.start_add(req, ctx);
@@ -1382,6 +1387,7 @@ impl eframe::App for App {
             }
         }
         self.poll_tasks(&ctx);
+        self.keep_in_front(&ctx);
         self.sweep_temps(&ctx);
         self.poll_update(&ctx);
         self.sync_drives();
@@ -1495,17 +1501,6 @@ impl eframe::App for App {
         {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
-    }
-}
-
-/// После проверки перетаскивания: вернуть архив панели и запомнить пароль, введённый при «броске».
-#[cfg(debug_assertions)]
-fn probe_keep(app: &mut App, job: Option<Box<dyn easyzip::Job>>, entered: Option<String>) {
-    let s = app.pm().session.as_mut().unwrap();
-    s.job = job;
-    if entered.is_some() {
-        eprintln!("drag: password remembered");
-        s.password = entered;
     }
 }
 
@@ -1698,7 +1693,7 @@ pub(super) fn run_test_script(app: &mut App, ctx: &egui::Context) {
                 app.submit_password(p.tab, p.pane, p.retry, arg.to_string(), ctx);
             }
             match &app.password {
-                Some(p) => eprintln!("password prompt: wrong={} {}", p.wrong, p.title),
+                Some(p) => eprintln!("password prompt: wrong={} {} note={:?}", p.wrong, p.title, p.note),
                 None => eprintln!("password accepted"),
             }
         }
@@ -1713,17 +1708,17 @@ pub(super) fn run_test_script(app: &mut App, ctx: &egui::Context) {
                 Location::Folder(_) => super::dnd::probe_files(&app.p().selected_paths()),
                 Location::Archive { .. } => {
                     let sel = app.p().archive_selection().unwrap();
-                    let pw = app.drag_password(&sel);
+                    let pw = app.drag_password();
                     let dest = app.temps.reserve(false);
                     let out = app.temps.reserve(true);
                     let hwnd = app.hwnd;
                     let job = app.pm().session.as_mut().unwrap().job.take().unwrap();
-                    let (job, entered, r) = if cmd == "probe_hdrop" {
+                    let (job, r) = if cmd == "probe_hdrop" {
                         super::dnd::probe_hdrop(hwnd, job, sel, dest.clone(), pw)
                     } else {
                         super::dnd::probe_virtual(hwnd, job, sel, dest.clone(), pw, &out, cmd == "probe_vrev")
                     };
-                    probe_keep(app, job, entered);
+                    app.pm().session.as_mut().unwrap().job = job;
                     // Как после настоящего перетаскивания: «бросок» состоялся (или отменён — «probe_hdrop:cancel»).
                     let used = dest.exists();
                     pending_release.push(out);
@@ -1756,19 +1751,37 @@ pub(super) fn run_test_script(app: &mut App, ctx: &egui::Context) {
             }
         }
         // «Бросок» выбранного из архива в папку настоящим приёмником оболочки Windows.
-        "probe_shell" => {
+        // «probe_explorer» — тем же приёмником, но в процессе Проводника.
+        "probe_shell" | "probe_explorer" => {
             let sel = app.p().archive_selection().unwrap();
-            let pw = app.drag_password(&sel);
+            let pw = app.drag_password();
             let dest = app.temps.reserve(false);
             pending_release.push(dest.clone());
             let hwnd = app.hwnd;
             let job = app.pm().session.as_mut().unwrap().job.take().unwrap();
-            let (job, entered, r) = super::dnd::probe_shell_drop(hwnd, job, sel, dest, pw, std::path::Path::new(arg));
-            probe_keep(app, job, entered);
+            let dir = std::path::Path::new(arg);
+            let (job, landing, r) = super::dnd::probe_shell_drop(hwnd, job, sel.clone(), dest, pw, dir, cmd == "probe_explorer");
+            app.pm().session.as_mut().unwrap().job = job;
             match r {
                 Ok(s) => eprintln!("shell drop: {s}"),
                 Err(e) => eprintln!("shell drop error: {e}"),
             }
+            if let Some(l) = landing {
+                app.drop_locked(sel, l);
+            }
+        }
+        // Куда распаковал бы EasyZip: «landing:окно|имя из подсказки Проводника».
+        "landing" => {
+            let (window, name) = arg.split_once('|').unwrap();
+            eprintln!("landing: {name:?} -> {:?}", super::landing::probe(window.parse().unwrap(), name));
+        }
+        "password_cancel" => app.cancel_password(ctx),
+        // Настоящий DoDragDrop: кнопка мыши не нажата, так что «бросок» происходит сразу. Только для
+        // архива под неизвестным паролем — тогда файлы никому не отдаются, где бы ни была мышь.
+        "real_drag" => {
+            assert!(app.drag_password().needed && app.drag_password().known.is_none());
+            app.start_drag(app.active, ctx);
+            eprintln!("real drag: returned, password asked={}", app.password.is_some());
         }
         "wait" => std::thread::sleep(Duration::from_millis(arg.parse().unwrap_or(500))),
         // Правый (rclick) или левый (lclick) щелчок через ввод egui: «bg» — пустое место внизу
@@ -1812,6 +1825,9 @@ pub(super) fn run_test_script(app: &mut App, ctx: &egui::Context) {
             eprintln!("tabs: {} current={}", app.tabs.len(), app.tab);
             if let Some((_, t, _, _)) = &app.toast {
                 eprintln!("toast: {t}");
+            }
+            if let Some(p) = &app.password {
+                eprintln!("password prompt: wrong={} {} note={:?}", p.wrong, p.title, p.note);
             }
             for e in &app.exists {
                 eprintln!("exists: {}", e.names.join(", "));

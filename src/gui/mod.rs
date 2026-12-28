@@ -1,12 +1,12 @@
 //! Файловый менеджер EasyZip: одна или две панели (как в 7-Zip), папки и архивы открываются
 //! одинаково, файлы — программами Windows, архив целиком распаковывается «на месте».
 
-mod askpass;
 mod chrome;
 mod dnd;
 mod drives;
 mod extract;
 mod http;
+mod landing;
 mod model;
 mod pack;
 mod settings;
@@ -28,6 +28,7 @@ use easyzip::{Ctx, EzError, Job, Selection, Settings, analyze, error_kind, journ
 use eframe::egui::{self, Color32, Sense};
 
 use extract::ExtractDialog;
+use landing::{Landing, Place};
 use model::{ArchiveTree, Kind, Location, Row, SortBy, is_archive_name, read_folder, sort_rows};
 use tabs::{Tab, all_panes};
 
@@ -80,6 +81,11 @@ fn fmt_time(t: SystemTime) -> String {
 
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Имя папки; у диска, у которого имени нет, — путь.
+fn folder_name(p: &Path) -> String {
+    Some(file_name(p)).filter(|n| !n.is_empty()).unwrap_or_else(|| p.display().to_string())
 }
 
 // --------------------------------------------------------------------------------- значки
@@ -147,10 +153,36 @@ enum Then {
 }
 
 enum TaskResult {
-    Folder { generation: u64, rows: std::io::Result<Vec<Row>> },
-    ArchiveOpened { file: PathBuf, inner: String, password: Option<String>, result: anyhow::Result<Box<dyn Job>> },
-    Extracted { job: Box<dyn Job>, sel: Selection, dest: PathBuf, then: Then, result: anyhow::Result<Vec<PathBuf>> },
-    FileOp { what: String, result: Result<(), String>, select: Option<String> },
+    Folder {
+        generation: u64,
+        rows: std::io::Result<Vec<Row>>,
+    },
+    ArchiveOpened {
+        file: PathBuf,
+        inner: String,
+        password: Option<String>,
+        result: anyhow::Result<Box<dyn Job>>,
+    },
+    Extracted {
+        job: Box<dyn Job>,
+        sel: Selection,
+        dest: PathBuf,
+        then: Then,
+        result: anyhow::Result<Vec<PathBuf>>,
+    },
+    /// Пароль, введённый после «броска», проверен.
+    Checked {
+        job: Box<dyn Job>,
+        sel: Selection,
+        place: Place,
+        password: String,
+        result: Result<(), String>,
+    },
+    FileOp {
+        what: String,
+        result: Result<(), String>,
+        select: Option<String>,
+    },
     Added(Box<pack::Added>),
 }
 
@@ -167,10 +199,37 @@ struct Task {
     opening: bool,
 }
 
+/// Окно Windows «Куда извлечь».
+fn pick_folder(near: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("EASYZIP_TEST_NO_LAUNCH").is_some() {
+        eprintln!("pick folder near {near:?}");
+        return std::env::var_os("EASYZIP_TEST_PICK").map(PathBuf::from);
+    }
+    let dialog = rfd::FileDialog::new().set_title(t!("Куда извлечь", "Extract to"));
+    match near {
+        Some(dir) => dialog.set_directory(dir),
+        None => dialog,
+    }
+    .pick_folder()
+}
+
 /// Что повторить после ввода пароля.
 enum Retry {
-    Open { file: PathBuf, inner: String },
-    Extract { sel: Selection, dest: PathBuf, then: Then },
+    Open {
+        file: PathBuf,
+        inner: String,
+    },
+    Extract {
+        sel: Selection,
+        dest: PathBuf,
+        then: Then,
+    },
+    /// Файлы под паролем перетащили в другую программу: распаковать туда, куда бросили.
+    Drop {
+        sel: Selection,
+        place: Place,
+    },
     Add(pack::AddRequest),
 }
 
@@ -179,6 +238,8 @@ struct PasswordPrompt {
     pane: usize,
     title: String,
     wrong: bool,
+    /// Пояснение под заголовком (что будет после ввода) и подробности к нему.
+    note: Option<(String, String)>,
     text: String,
     retry: Retry,
 }
@@ -261,7 +322,7 @@ impl Pane {
         } else {
             rows.iter().map(|r| r.inner.clone()).collect()
         };
-        Some(Selection { paths, base: inner.clone() })
+        Some(Selection { paths, base: inner.clone(), ..Default::default() })
     }
 
     fn folder(&self) -> Option<PathBuf> {
@@ -340,6 +401,8 @@ pub struct App {
     pack: Option<pack::PackDialog>,
     /// Что делать с файлами, которые в архиве уже есть (вопросы по очереди).
     exists: Vec<pack::ExistsPrompt>,
+    /// До какого времени держать окно впереди: после «броска» вперёд выходит получатель.
+    front_until: Option<Instant>,
     /// Архивы, в которые сейчас добавляются файлы.
     adding: Vec<PathBuf>,
     toast: Option<(Color32, String, Instant, Option<PathBuf>)>,
@@ -370,6 +433,7 @@ impl App {
             Ok(raw_window_handle::RawWindowHandle::Win32(w)) => w.hwnd.get(),
             _ => 0,
         };
+        easyzip::util::set_window_icon(hwnd);
         let own_frame = hwnd != 0 && chrome::install(hwnd, &cc.egui_ctx);
         let alpha = cc.wgpu_render_state.as_ref().is_some_and(|s| s.adapter.get_info().backend == eframe::wgpu::Backend::Dx12);
         theme::set_look(&cc.egui_ctx, hwnd, alpha && own_frame, theme::load_look());
@@ -393,6 +457,7 @@ impl App {
             confirm_delete: None,
             pack: None,
             exists: Vec::new(),
+            front_until: None,
             adding: Vec::new(),
             toast: None,
             quick: shell::known_folders(),
@@ -776,6 +841,9 @@ impl App {
         match p.retry {
             Retry::Extract { dest, .. } => self.temps.release(&dest),
             Retry::Add(_) => {}
+            Retry::Drop { .. } => {
+                journal::info(t!("Пароль не введён — перетаскивание отменено", "No password entered, the drag was cancelled"))
+            }
             Retry::Open { file, .. } => {
                 // Вкладка ждала именно этот архив — показать папку, где он лежит, а не вечную загрузку.
                 let near = file.parent().filter(|_| !self.temps.contains(&file)).map(Path::to_path_buf);
@@ -904,6 +972,7 @@ impl App {
                                 pane: self.active,
                                 title: tf!("Пароль для «{name}»", "Password for “{name}”"),
                                 wrong: matches!(error_kind(&e), Some(EzError::WrongPassword)) || password.is_some(),
+                                note: None,
                                 text: String::new(),
                                 retry: Retry::Open { file, inner },
                             });
@@ -988,6 +1057,7 @@ impl App {
                                 pane: self.active,
                                 title: t!("Пароль для извлечения", "Password for extraction").into(),
                                 wrong,
+                                note: None,
                                 text: String::new(),
                                 retry: Retry::Extract { sel, dest, then },
                             });
@@ -995,6 +1065,18 @@ impl App {
                         Some(EzError::Cancelled) => self.toast(AMBER, t!("Извлечение остановлено", "Extraction stopped"), None),
                         _ => self.toast(RED, tf!("Ошибка извлечения: {e:#}", "Extraction error: {e:#}"), None),
                     },
+                }
+            }
+            TaskResult::Checked { job, sel, place, password, result } => {
+                if let Some(s) = self.pm().session.as_mut() {
+                    s.job = Some(job);
+                    if result.is_ok() {
+                        s.password = Some(password);
+                    }
+                }
+                match result {
+                    Ok(()) => self.finish_drop(sel, place, ctx),
+                    Err(e) => self.ask_drop_password(sel, place, Some(e)),
                 }
             }
             TaskResult::FileOp { what, result, select } => {
@@ -1028,7 +1110,7 @@ impl App {
                     self.temps.set_origin(&dest, here);
                 }
                 let base = row.inner.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
-                let sel = Selection { paths: vec![row.inner.clone()], base };
+                let sel = Selection { paths: vec![row.inner.clone()], base, ..Default::default() };
                 let then = if row.is_archive() { Then::Browse } else { Then::Open };
                 self.extract(sel, dest, then, ctx);
             }
@@ -1040,7 +1122,7 @@ impl App {
         let Location::Archive { file, .. } = &self.p().loc else { return };
         let near = file.parent().map(Path::to_path_buf).unwrap_or_default();
         let dest = if ask {
-            match rfd::FileDialog::new().set_title(t!("Куда извлечь", "Extract to")).set_directory(&near).pick_folder() {
+            match pick_folder(Some(&near)) {
                 Some(d) => d,
                 None => return,
             }
@@ -1282,6 +1364,7 @@ impl App {
         }
         self.active = pane;
         self.sync_drop_shared(ctx);
+        let mut locked = None;
         let result = match self.p().loc.clone() {
             Location::Folder(_) => {
                 let paths = self.p().selected_paths();
@@ -1297,7 +1380,7 @@ impl App {
             }
             Location::Archive { .. } => {
                 let Some(sel) = self.p().archive_selection() else { return };
-                let pw = self.drag_password(&sel);
+                let pw = self.drag_password();
                 let Some(session) = self.pm().session.as_mut() else { return };
                 let Some(job) = session.job.take() else { return };
                 journal::info(tf!(
@@ -1308,7 +1391,7 @@ impl App {
                     if pw.known.is_some() {
                         t!(" (пароль введён)", " (password entered)")
                     } else if pw.needed {
-                        t!(" (зашифровано — пароль спрошу при «броске»)", " (encrypted: the password will be asked on drop)")
+                        t!(" (зашифровано — пароль спрошу после «броска»)", " (encrypted: the password will be asked after the drop)")
                     } else {
                         ""
                     }
@@ -1316,16 +1399,17 @@ impl App {
                 // Папка понадобится, только если файлы попросит программа без поддержки потока.
                 let dest = self.temps.reserve(false);
                 self.drop_shared.lock().unwrap().internal = Some((pane, true));
-                let (state, r) = dnd::drag_from_archive(self.hwnd, job, sel, dest.clone(), pw);
+                let (state, r) = dnd::drag_from_archive(self.hwnd, job, sel.clone(), dest.clone(), pw);
                 self.drop_shared.lock().unwrap().internal = None;
-                let (job, error, used, streamed, entered, cancelled) = {
+                let (job, error, used, streamed, landing) = {
                     let mut st = state.lock().unwrap();
-                    (st.finish(), st.error.take(), st.temp_used(), st.streamed, st.entered_password(), st.cancelled)
+                    (st.finish(), st.error.take(), st.temp_used(), st.streamed, st.landing.take())
                 };
                 journal::info(tf!(
-                    "Перетаскивание закончено: {}, передано {}{}{}",
-                    "Drag finished: {}, transferred {}{}{}",
+                    "Перетаскивание закончено: {}, передано {}{}",
+                    "Drag finished: {}, transferred {}{}",
                     match &r {
+                        _ if landing.is_some() => t!("нужен пароль", "a password is needed").to_string(),
                         Ok(0) => t!("отменено или не принято", "cancelled or not accepted").to_string(),
                         Ok(1) => t!("скопировано", "copied").to_string(),
                         Ok(2) => t!("перемещено", "moved").to_string(),
@@ -1333,24 +1417,17 @@ impl App {
                         Err(e) => tf!("ошибка: {e}", "error: {e}"),
                     },
                     easyzip::human(streamed),
-                    if used { t!(", через временную папку", ", via a temporary folder") } else { "" },
-                    if cancelled { t!(", пароль не введён", ", no password entered") } else { "" }
+                    if used { t!(", через временную папку", ", via a temporary folder") } else { "" }
                 ));
                 if let Some(s) = self.panes[pane].session.as_mut() {
                     s.job = job;
-                    // Пароль, введённый при «броске», больше не спрашивать.
-                    if entered.is_some() {
-                        s.password = entered;
-                    }
                 }
                 self.after_archive_drag(&dest, used, *r.as_ref().unwrap_or(&0));
                 if let Some(e) = error {
                     self.toast(RED, tf!("Не удалось извлечь: {e}", "Could not extract: {e}"), None);
-                } else if cancelled {
-                    self.toast(AMBER, t!("Перетаскивание отменено: пароль не введён", "Drag cancelled: no password entered"), None);
                 }
-                // Отказ от пароля получатель сообщает ошибкой «броска» — это не ошибка.
-                if cancelled { Ok(()) } else { r.map(|_| ()) }
+                locked = landing.map(|l| (sel, l));
+                r.map(|_| ())
             }
             Location::Computer => return,
         };
@@ -1359,37 +1436,182 @@ impl App {
         }
         // «Бросок» в соседнюю панель приёмник только записал — выполняем его здесь.
         self.handle_drops(ctx);
+        if let Some((sel, landing)) = locked {
+            self.drop_locked(sel, landing);
+        }
         // Кнопку мыши отпустили внутри цикла перетаскивания Windows — egui об этом не узнал.
         ctx.input_mut(|i| i.pointer = Default::default());
         ctx.request_repaint();
     }
 
-    /// Пароль для перетаскивания из архива активной панели. Если среди перетаскиваемого (в том
-    /// числе внутри папок) есть зашифрованные файлы, а пароль не введён, его спросят при
-    /// «броске» — когда получатель начнёт забирать файлы — и проверят на самом маленьком
-    /// зашифрованном файле из перетаскиваемого.
-    fn drag_password(&self, sel: &Selection) -> dnd::DragPassword {
+    /// Пароль для перетаскивания из архива активной панели: известен ли он и нужен ли — есть ли
+    /// зашифрованные файлы среди перетаскиваемого, в том числе внутри папок.
+    fn drag_password(&self) -> dnd::DragPassword {
         let p = self.p();
         let rows = p.selection();
         let needed = if rows.is_empty() { p.rows.iter().any(|r| r.encrypted) } else { rows.iter().any(|r| r.encrypted) };
-        let session = p.session.as_ref();
+        dnd::DragPassword { known: p.session.as_ref().and_then(|s| s.password.clone()), needed }
+    }
+
+    /// Файлы под паролем бросили в другую программу. Она уже отпущена и ничего не ждёт: спросить
+    /// пароль в своём окне и распаковать туда, куда бросили.
+    fn drop_locked(&mut self, sel: Selection, landing: Landing) {
+        let place = landing.place();
+        journal::info(match &place {
+            Place::Folder(dir) => {
+                tf!("Файлы бросили в {} — спрашиваю пароль", "The files were dropped into {}, asking for the password", dir.display())
+            }
+            Place::Unclear(_) => t!(
+                "Файлы бросили в Проводник (папка не определена) — спрашиваю пароль",
+                "The files were dropped into Explorer (folder unknown), asking for the password"
+            )
+            .into(),
+            Place::Program => t!(
+                "Файлы бросили в другую программу — спрашиваю пароль",
+                "The files were dropped into another program, asking for the password"
+            )
+            .into(),
+        });
+        self.front_until = Some(Instant::now() + Duration::from_millis(1500));
+        self.ask_drop_password(sel, place, None);
+    }
+
+    fn ask_drop_password(&mut self, sel: Selection, place: Place, error: Option<String>) {
+        let wrong = error.is_some();
+        // У 7z и старых RAR неверный пароль не отличить от повреждения.
+        let reason = error.filter(|e| e != dnd::wrong_password());
+        let note = match &place {
+            _ if reason.is_some() => t!("Или файл в архиве повреждён", "Or the file in the archive is damaged").into(),
+            Place::Folder(dir) => tf!("Распаковать в «{}»", "Unpack to “{}”", folder_name(dir)),
+            Place::Unclear(_) => t!("Папку выберете после пароля", "You will choose the folder after the password").into(),
+            Place::Program => t!("После пароля перетащите файлы ещё раз", "After the password, drag the files again").into(),
+        };
+        let details = match &place {
+            _ if reason.is_some() => reason.unwrap(),
+            Place::Folder(dir) => dir.display().to_string(),
+            _ => note.clone(),
+        };
+        self.password = Some(PasswordPrompt {
+            tab: self.tab_id(),
+            pane: self.active,
+            title: t!("Пароль для извлечения", "Password for extraction").into(),
+            wrong,
+            note: Some((note, details)),
+            text: String::new(),
+            retry: Retry::Drop { sel, place },
+        });
+    }
+
+    /// Проверить пароль на одном файле из выбранного (обычно самом маленьком) — до того, как в папке
+    /// назначения что-то появится.
+    fn check_drop_password(&mut self, sel: Selection, place: Place, password: String, ctx: &egui::Context) {
+        let pane = self.active;
+        let tab = self.tab_id();
+        let Some(session) = self.pm().session.as_mut() else { return };
         let inside = |inner: &str| {
             sel.paths.iter().any(|s| inner == s || inner.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with('/')))
         };
-        let check = session.filter(|_| needed).and_then(|s| {
-            let encrypted = || s.tree.dirs.values().flatten().filter(|r| r.kind == Kind::ArcFile && r.encrypted);
-            let size = |r: &&Row| r.size.unwrap_or(u64::MAX);
-            encrypted()
-                .filter(|r| inside(&r.inner))
-                .min_by_key(size)
-                .or_else(|| encrypted().min_by_key(size))
-                .map(|r| (r.inner.clone(), r.size.unwrap_or(0)))
+        let encrypted = || session.tree.dirs.values().flatten().filter(|r| r.kind == Kind::ArcFile && r.encrypted);
+        let size = |r: &&Row| r.size.unwrap_or(u64::MAX);
+        let smallest = encrypted().filter(|r| inside(&r.inner)).min_by_key(size).or_else(|| encrypted().min_by_key(size));
+        let smallest = smallest.map(|r| (r.inner.clone(), r.size.unwrap_or(0)));
+        // В «сплошном» архиве маленький файл может лежать в самом конце — берём первый по порядку.
+        let first = session.job.as_ref().filter(|j| j.analysis().solid).and_then(|j| {
+            let item = j.stream_plan(&sel).into_iter().find(|i| !i.is_dir && i.size > 0)?;
+            Some((if sel.base.is_empty() { item.rel } else { format!("{}/{}", sel.base, item.rel) }, item.size))
         });
-        dnd::DragPassword {
-            known: session.and_then(|s| s.password.clone()),
-            needed,
-            check,
-            archive: session.and_then(|s| s.file.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        let check = first.or(smallest);
+        let Some(mut job) = session.job.take() else { return };
+        let task_ctx = Ctx::new();
+        let (tx, rx) = channel();
+        let (c, repaint) = (task_ctx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = match check {
+                Some((inner, size)) => dnd::verify_password(job.as_mut(), &inner, size, &password, &c),
+                None => Ok(()),
+            };
+            let _ = tx.send(TaskResult::Checked { job, sel, place, password, result });
+            repaint.request_repaint();
+        });
+        self.tasks.push(Task {
+            tab,
+            pane,
+            title: t!("Проверяю пароль", "Checking the password").into(),
+            ctx: task_ctx,
+            rx,
+            started: Instant::now(),
+            cancellable: false,
+            opening: false,
+        });
+    }
+
+    /// Пароль подошёл — закончить то, что начал «бросок».
+    fn finish_drop(&mut self, sel: Selection, place: Place, ctx: &egui::Context) {
+        let dest = match place {
+            Place::Folder(dir) => dir,
+            Place::Unclear(near) => {
+                let Some(dir) = pick_folder(near.as_deref()) else { return };
+                dir
+            }
+            Place::Program => {
+                let text = t!("Пароль принят — перетащите файлы ещё раз", "Password accepted: drag the files again");
+                return self.toast(GOOD, text, None);
+            }
+        };
+        // Проводник спросил бы, что делать с файлами, которые в папке уже есть, — спросим и мы.
+        let Some(job) = self.p().session.as_ref().and_then(|s| s.job.as_ref()) else { return };
+        let taken: Vec<String> = job
+            .stream_plan(&sel)
+            .into_iter()
+            .filter(|i| !i.is_dir)
+            .filter(|i| {
+                let mut p = dest.clone();
+                p.extend(easyzip::util::safe_parts(&i.rel));
+                p.exists()
+            })
+            .map(|i| i.rel)
+            .collect();
+        if taken.is_empty() {
+            return self.extract(sel, dest.clone(), Then::Report(dest), ctx);
+        }
+        let (tab, pane) = (self.tab_id(), self.active);
+        self.exists.push(pack::ExistsPrompt { tab, pane, names: taken, what: pack::Clash::Extract { sel, dest } });
+    }
+
+    /// После «броска» вперёд выходит окно получателя — вернуть своё, чтобы пароль было видно.
+    fn keep_in_front(&mut self, ctx: &egui::Context) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GetForegroundWindow, HWND_NOTOPMOST, HWND_TOPMOST,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
+        };
+        let Some(until) = self.front_until else { return };
+        let hwnd = self.hwnd as windows_sys::Win32::Foundation::HWND;
+        let done = self.password.is_none() || Instant::now() > until;
+        unsafe {
+            if self.password.is_some() && GetForegroundWindow() != hwnd {
+                SetForegroundWindow(hwnd);
+                if GetForegroundWindow() != hwnd {
+                    // Windows не всегда даёт сделать окно активным, но поднять его над другими можно.
+                    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                    if done {
+                        let info = FLASHWINFO {
+                            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                            hwnd,
+                            dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                            uCount: 3,
+                            dwTimeout: 0,
+                        };
+                        FlashWindowEx(&info);
+                    }
+                }
+            }
+        }
+        if done {
+            self.front_until = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -1524,23 +1746,4 @@ impl App {
         let pos = egui::pos2(x as f32 / ppp, y as f32 / ppp);
         (0..if self.dual { 2 } else { 1 }).find(|&i| self.panes[i].rect.contains(pos))
     }
-}
-
-/// Значок окна.
-pub fn icon() -> egui::IconData {
-    let (w, h) = (64u32, 64u32);
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            if !(8..56).contains(&x) || !(6..58).contains(&y) {
-                continue;
-            }
-            let band = ((y - 6) / 13).min(3) as usize;
-            let shade = [[52, 120, 246, 255], [74, 140, 250, 255], [110, 165, 252, 255], [160, 196, 253, 160]][band];
-            let zip = (29..35).contains(&x) && (y / 3) % 2 == 0;
-            let i = ((y * w + x) * 4) as usize;
-            rgba[i..i + 4].copy_from_slice(&if zip { [255, 255, 255, 230] } else { shade });
-        }
-    }
-    egui::IconData { rgba, width: w, height: h }
 }

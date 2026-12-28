@@ -66,7 +66,7 @@ Without a window (for scripts and AI agents): `EasyZip-Setup-<version>.exe /S` i
 removes. Options: `--dir FOLDER`, `--no-desktop`, `--no-start-menu`, `--no-default`, `--no-path`; the full list is
 in `/?`. Exit codes: 0: done, 1: error, 2: wrong options, 3: EasyZip is running, 4: not installed, 5: a newer version
 is installed (use `--allow-downgrade` to go back). PowerShell does not wait for programs with a window, so use
-`Start-Process .\EasyZip-Setup-0.4.1.exe -ArgumentList '/S' -Wait`.
+`Start-Process .\EasyZip-Setup-0.4.2.exe -ArgumentList '/S' -Wait`.
 
 ## The file manager
 
@@ -103,8 +103,11 @@ with attachments, and File Explorer writes the data straight to the folder where
 folder. The archive does not change. Programs that do not understand virtual files (browsers, messengers) get an ordinary
 list of files, which are first extracted to a temporary folder on the system drive.
 
-If the files are encrypted and you have not entered the password yet, EasyZip asks for it when you drop them. A wrong
-password is rejected at once, the right one is remembered until the archive is closed. “Cancel” copies nothing.
+If the files are encrypted and you have not entered the password yet, EasyZip asks for it right after you drop them, in its
+own window, and then unpacks the files into the folder where you dropped them. File Explorer does not wait meanwhile. A
+wrong password is rejected at once, the right one is remembered until the archive is closed. If the folder already has such
+files, EasyZip asks whether to replace them. “Cancel” copies nothing. If you drop onto something other than an open folder
+(the folder tree, a shortcut), you choose the folder after the password; for other programs, drag the files once more.
 
 | Keys | Action |
 |---|---|
@@ -244,7 +247,7 @@ For installed copies to see the new version, create a GitHub release tagged `v<v
 the same name:
 
 ```powershell
-gh release create v0.4.1 dist\EasyZip-Setup-0.4.1.exe --title "EasyZip 0.4.1" --notes "What is new"
+gh release create v0.4.2 dist\EasyZip-Setup-0.4.2.exe --title "EasyZip 0.4.2" --notes "What is new"
 ```
 
 The texts are stored in the code in pairs: `t!("Открыть", "Open")`, or `tf!(…)` with substitutions (see `src/lang.rs`).

@@ -5,6 +5,8 @@
 //!   Проводник читает распакованные данные потоком прямо из архива и пишет их сразу на место,
 //!   без временной папки. Программам, которые виртуальные файлы не понимают (браузеры,
 //!   мессенджеры), отдаётся обычный список файлов — тогда выбранное извлекается во временную папку.
+//! * Наружу, файлы под неизвестным паролем — получателю не отдаются: «бросок» завершается сразу,
+//!   а пароль EasyZip спрашивает в своём окне и распаковывает туда, куда бросили (`landing`).
 //! * Внутрь — свой приёмник «бросков»: из Проводника архив открывается, папка — открывается;
 //!   между панелями файлы перемещаются (с Ctrl — копируются), из архива — извлекаются прямо туда.
 
@@ -17,9 +19,11 @@ use std::time::{Duration, Instant};
 
 use easyzip::{Ctx, Job, Selection, StreamItem, StreamSink, journal};
 use eframe::egui;
+
+use super::landing::Landing;
 use windows::Win32::Foundation::{
-    DATA_S_SAMEFORMATETC, DV_E_FORMATETC, DV_E_LINDEX, E_FAIL, E_NOTIMPL, FILETIME, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT,
-    POINTL, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
+    DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, DV_E_LINDEX, E_FAIL,
+    E_NOTIMPL, FILETIME, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, POINTL, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemAlloc, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject,
@@ -29,15 +33,15 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
-    RegisterDragDrop, RevokeDragDrop,
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropSource, IDropSource_Impl,
+    IDropTarget, IDropTarget_Impl, RegisterDragDrop, RevokeDragDrop,
 };
-use windows::Win32::System::SystemServices::{MK_CONTROL, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, DROPFILES, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW,
-    HDROP, ILFree, IProgressDialog, PROGDLG_AUTOTIME, PROGDLG_NOMINIMIZE, SHCreateShellItemArrayFromIDLists, SHCreateStdEnumFmtEtc,
-    SHDoDragDrop, SHParseDisplayName,
+    BHID_DataObject, DROPDESCRIPTION, DROPFILES, DROPIMAGE_INVALID, DROPIMAGE_NONE, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE,
+    FD_PROGRESSUI, FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW, HDROP, ILFree, IProgressDialog, PROGDLG_AUTOTIME, PROGDLG_NOMINIMIZE,
+    SHCreateShellItemArrayFromIDLists, SHCreateStdEnumFmtEtc, SHDoDragDrop, SHParseDisplayName,
 };
 use windows::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, Ref, implement};
 
@@ -114,38 +118,38 @@ fn read_hdrop(data: &IDataObject) -> Option<Vec<PathBuf>> {
 }
 
 /// Кто под курсором: наше окно, Проводник или другая программа.
-#[derive(PartialEq)]
-enum Under {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Under {
     Us,
     Explorer,
     Other,
 }
 
-fn window_under_cursor() -> Under {
+pub fn window_under_cursor() -> (Under, isize) {
     use windows_sys::Win32::Foundation::{CloseHandle, POINT as SPOINT};
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowThreadProcessId, WindowFromPoint};
     unsafe {
         let mut pt = SPOINT { x: 0, y: 0 };
         if GetCursorPos(&mut pt) == 0 {
-            return Under::Other;
+            return (Under::Other, 0);
         }
         let hwnd = WindowFromPoint(pt);
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == std::process::id() {
-            return Under::Us;
+            return (Under::Us, hwnd as isize);
         }
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return Under::Other;
+            return (Under::Other, hwnd as isize);
         }
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
         CloseHandle(h);
         let name = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
-        if ok && name.ends_with("\\explorer.exe") { Under::Explorer } else { Under::Other }
+        (if ok && name.ends_with("\\explorer.exe") { Under::Explorer } else { Under::Other }, hwnd as isize)
     }
 }
 
@@ -221,16 +225,12 @@ pub struct DragPassword {
     pub known: Option<String>,
     /// Среди перетаскиваемого (в том числе внутри папок) есть зашифрованные файлы.
     pub needed: bool,
-    /// На каком файле проверять введённый пароль: путь в архиве и размер.
-    pub check: Option<(String, u64)>,
-    /// Имя архива — для окна пароля.
-    pub archive: String,
 }
 
 /// Проверить пароль: расшифровать файл `inner` (целиком, со сверкой контрольной суммы; у очень
 /// большого — только начало, чего почти всегда хватает, чтобы заметить неверный пароль).
 /// `Err(wrong_password())` — не подошёл; другая ошибка — файл не расшифровался по другой причине.
-pub fn verify_password(job: &mut dyn Job, inner: &str, size: u64, pw: &str) -> Result<(), String> {
+pub fn verify_password(job: &mut dyn Job, inner: &str, size: u64, pw: &str, ctx: &Ctx) -> Result<(), String> {
     struct Probe {
         left: u64,
     }
@@ -256,9 +256,9 @@ pub fn verify_password(job: &mut dyn Job, inner: &str, size: u64, pw: &str) -> R
     }
     const FULL_CHECK: u64 = 64 << 20;
     let base = inner.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
-    let sel = Selection { paths: vec![inner.to_string()], base };
+    let sel = Selection { paths: vec![inner.to_string()], base, ..Default::default() };
     let mut probe = Probe { left: if size <= FULL_CHECK { u64::MAX } else { 1 << 20 } };
-    let r = match job.stream_selected(&sel, Some(pw), &Ctx::new(), &mut probe) {
+    let r = match job.stream_selected(&sel, Some(pw), ctx, &mut probe) {
         Ok(()) => Ok(()),
         Err(e) if e.chain().any(|c| c.is::<Enough>()) => Ok(()),
         Err(e) => match easyzip::error_kind(&e) {
@@ -277,37 +277,20 @@ pub fn wrong_password() -> &'static str {
     t!("неверный пароль", "wrong password")
 }
 
-/// Кнопка мыши ещё нажата — перетаскивание идёт, «броска» не было.
-fn still_dragging() -> bool {
-    #[cfg(debug_assertions)]
-    if super::askpass::test_mode() {
-        // Проверки без мыши: «кнопка нажата» — только если так задано.
-        return std::env::var_os("EASYZIP_TEST_DRAGGING").is_some();
-    }
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
-    unsafe { [VK_LBUTTON, VK_RBUTTON].iter().any(|&k| GetAsyncKeyState(k as i32) as u16 & 0x8000 != 0) }
-}
-
-/// Отмена пользователем — так её понимает Проводник.
-fn cancelled_error() -> windows::core::Error {
-    windows::Win32::Foundation::ERROR_CANCELLED.to_hresult().into()
-}
-
 /// Состояние перетаскивания из архива: архив, выбранное, фоновая распаковка.
 pub struct ArchiveDrag {
     job: Option<Box<dyn Job>>,
     sel: Selection,
     password: Option<String>,
-    /// Пароль нужен (есть зашифрованные файлы); если он не известен — спросить при «броске».
-    needed: bool,
-    check: Option<(String, u64)>,
-    archive: String,
-    /// Окно пароля открыто.
-    asking: bool,
-    /// Пароль спрошен при «броске» и подошёл — его стоит запомнить.
-    entered: bool,
-    /// Пароль спрашивали, а пользователь отказался — данные больше не выдаются.
-    pub cancelled: bool,
+    /// Есть зашифрованные файлы, а пароль неизвестен: содержимое не выдаётся.
+    locked: bool,
+    /// Папка, над которой сейчас курсор: Проводник называет её в подсказке «Копировать в …».
+    over: Option<String>,
+    /// Кнопку отпустили, а файлы ещё закрыты паролем: где это было.
+    pub landing: Option<Landing>,
+    /// Проверки без мыши: куда «бросают», где бы ни был настоящий курсор.
+    #[cfg(debug_assertions)]
+    probe_dir: Option<PathBuf>,
     hwnd: isize,
     plan: Vec<StreamItem>,
     /// Список виртуальных файлов для Проводника (с папками-родителями).
@@ -368,11 +351,6 @@ impl ArchiveDrag {
         self.current = None;
         self.buf.clear();
         self.buf_pos = 0;
-    }
-
-    /// Пароль, введённый при «броске» (и подошедший).
-    pub fn entered_password(&self) -> Option<String> {
-        if self.entered { self.password.clone() } else { None }
     }
 
     /// Понадобилась ли временная папка (файлы просила программа без поддержки потока).
@@ -610,73 +588,13 @@ impl ArchiveData {
     fn hdrop_allowed(&self) -> bool {
         // Проводнику — виртуальные файлы (без временной папки); нашему окну данные не нужны;
         // остальным программам — обычный список файлов.
-        self.hdrop.unwrap_or_else(|| window_under_cursor() == Under::Other)
+        self.hdrop.unwrap_or_else(|| window_under_cursor().0 == Under::Other)
     }
 
-    /// Пароль перед выдачей данных. Пока кнопка мыши нажата, получатель только присматривается
-    /// к перетаскиваемому: список файлов (`content = false`) отдаётся без пароля, содержимое — нет.
-    /// После «броска» пароль спрашивается окном Windows (получатель тем временем ждёт) и сразу
-    /// проверяется — до того, как получатель создаст папки и начнёт писать файлы.
-    fn password_gate(&self, content: bool) -> windows::core::Result<()> {
-        {
-            let st = self.state.lock().unwrap();
-            if st.cancelled {
-                return Err(cancelled_error());
-            }
-            if !st.needed || st.password.is_some() {
-                return Ok(());
-            }
-            if st.asking {
-                return Err(HRESULT(0x8000_000A_u32 as i32).into()); // E_PENDING
-            }
-        }
-        if still_dragging() {
-            return if content { Err(DV_E_FORMATETC.into()) } else { Ok(()) };
-        }
-        let (hwnd, archive) = {
-            let mut st = self.state.lock().unwrap();
-            st.asking = true;
-            (st.hwnd, st.archive.clone())
-        };
-        journal::info(t!(
-            "Перетаскивание: файлы забирают, а они зашифрованы — спрашиваю пароль",
-            "Drag: the files are being taken but are encrypted, asking for the password"
-        ));
-        #[cfg(debug_assertions)]
-        eprintln!("drag: asking password (content={content})");
-        let mut error: Option<String> = None;
-        let result = loop {
-            // Окно открыто без блокировки состояния: пока оно ждёт ввода, Windows может
-            // обратиться к объекту данных ещё раз.
-            let answer = super::askpass::ask(hwnd, &archive, error.as_deref());
-            let mut st = self.state.lock().unwrap();
-            let Some(pw) = answer else {
-                st.cancelled = true;
-                journal::info(t!("Пароль не введён — перетаскивание отменено", "No password entered, the drag was cancelled"));
-                break Err(cancelled_error());
-            };
-            st.stop();
-            let check = st.check.clone();
-            let verdict = match (check, st.job.as_mut()) {
-                (Some((inner, size)), Some(job)) => verify_password(job.as_mut(), &inner, size, &pw),
-                _ => Ok(()),
-            };
-            match verdict {
-                Ok(()) => {
-                    st.password = Some(pw);
-                    st.entered = true;
-                    break Ok(());
-                }
-                Err(e) if e == wrong_password() => {
-                    error = Some(t!("Пароль не подошёл — попробуйте ещё раз.", "Wrong password, please try again.").into())
-                }
-                // Зашифрованный файл не расшифровался (у 7z неверный пароль часто выглядит как
-                // ошибка данных) — тоже спросить снова, с причиной.
-                Err(e) => error = Some(tf!("Пароль не подошёл: {}", "Wrong password: {}", e.chars().take(150).collect::<String>())),
-            }
-        };
-        self.state.lock().unwrap().asking = false;
-        result
+    /// Содержимое файлов, закрытых паролем, не выдаётся. Спрашивать пароль здесь нельзя: получатель
+    /// ждёт ответа, и Проводник через секунду закрывает всё своим окном ожидания.
+    fn check_locked(&self) -> windows::core::Result<()> {
+        if self.state.lock().unwrap().locked { Err(DV_E_FORMATETC.into()) } else { Ok(()) }
     }
 }
 
@@ -685,7 +603,6 @@ impl IDataObject_Impl for ArchiveData_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
         let fmt = unsafe { &*pformatetcin };
         if fmt.cfFormat == self.cf_group && fmt.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
-            self.password_gate(false)?;
             let h = self.state.lock().unwrap().file_group_descriptor()?;
             return Ok(STGMEDIUM {
                 tymed: TYMED_HGLOBAL.0 as u32,
@@ -694,7 +611,7 @@ impl IDataObject_Impl for ArchiveData_Impl {
             });
         }
         if fmt.cfFormat == self.cf_contents && fmt.tymed & TYMED_ISTREAM.0 as u32 != 0 {
-            self.password_gate(true)?;
+            self.check_locked()?;
             let st = self.state.lock().unwrap();
             let Some(d) = usize::try_from(fmt.lindex).ok().and_then(|k| st.desc.get(k)) else {
                 return Err(DV_E_LINDEX.into());
@@ -713,7 +630,7 @@ impl IDataObject_Impl for ArchiveData_Impl {
             });
         }
         if fmt.cfFormat == CF_HDROP.0 && fmt.tymed & TYMED_HGLOBAL.0 as u32 != 0 && self.hdrop_allowed() {
-            self.password_gate(true)?;
+            self.check_locked()?;
             let files = self.state.lock().unwrap().ensure_temp_files().ok_or(windows::core::Error::from(E_FAIL))?;
             let h = make_hdrop(&files)?;
             return Ok(STGMEDIUM {
@@ -744,7 +661,22 @@ impl IDataObject_Impl for ArchiveData_Impl {
         DATA_S_SAMEFORMATETC
     }
 
-    fn SetData(&self, _: *const FORMATETC, _: *const STGMEDIUM, _: BOOL) -> windows::core::Result<()> {
+    fn SetData(&self, pformatetc: *const FORMATETC, pmedium: *const STGMEDIUM, _: BOOL) -> windows::core::Result<()> {
+        // Данные не храним — только запоминаем, какую папку Проводник назвал в своей подсказке.
+        unsafe {
+            if (*pformatetc).cfFormat == clipboard_format("DropDescription") && (*pmedium).tymed == TYMED_HGLOBAL.0 as u32 {
+                let h = (*pmedium).u.hGlobal;
+                let p = GlobalLock(h) as *const DROPDESCRIPTION;
+                if !p.is_null() {
+                    let d = std::ptr::read_unaligned(p);
+                    let _ = GlobalUnlock(h);
+                    let (kind, name) = (d.r#type, d.szInsert);
+                    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                    let known = kind != DROPIMAGE_INVALID && kind != DROPIMAGE_NONE && len > 0;
+                    self.state.lock().unwrap().over = known.then(|| String::from_utf16_lossy(&name[..len]));
+                }
+            }
+        }
         Err(E_NOTIMPL.into())
     }
 
@@ -769,6 +701,44 @@ impl IDataObject_Impl for ArchiveData_Impl {
 
     fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
         Err(OLE_E_ADVISENOTSUPPORTED.into())
+    }
+}
+
+/// Источник перетаскивания для файлов, закрытых паролем. Когда кнопку отпускают, он завершает
+/// перетаскивание, не отдавая файлов, и запоминает место: пароль EasyZip спросит в своём окне и
+/// распакует туда сам. Получатель при этом ничего не ждёт.
+#[implement(IDropSource)]
+struct LockedSource {
+    state: Arc<Mutex<ArchiveDrag>>,
+    /// Что получатель под курсором согласен сделать.
+    effect: std::sync::atomic::AtomicU32,
+}
+
+#[allow(non_snake_case)]
+impl IDropSource_Impl for LockedSource_Impl {
+    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if fescapepressed.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if grfkeystate.0 & MK_LBUTTON.0 != 0 {
+            return S_OK;
+        }
+        let mut st = self.state.lock().unwrap();
+        let landing = Landing::here(st.over.clone());
+        #[cfg(debug_assertions)]
+        let landing = Landing { fixed: st.probe_dir.clone(), ..landing };
+        if landing.ours() {
+            return DRAGDROP_S_DROP; // соседняя панель: извлечением занимается само окно
+        }
+        if self.effect.load(std::sync::atomic::Ordering::Relaxed) != DROPEFFECT_NONE.0 {
+            st.landing = Some(landing);
+        }
+        DRAGDROP_S_CANCEL
+    }
+
+    fn GiveFeedback(&self, dweffect: DROPEFFECT) -> HRESULT {
+        self.effect.store(dweffect.0, std::sync::atomic::Ordering::Relaxed);
+        DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
 
@@ -915,13 +885,12 @@ fn new_archive_drag(hwnd: isize, job: Box<dyn Job>, sel: Selection, temp_dest: P
     ArchiveDrag {
         job: Some(job),
         sel,
+        locked: pw.needed && pw.known.is_none(),
         password: pw.known,
-        needed: pw.needed,
-        check: pw.check,
-        archive: pw.archive,
-        asking: false,
-        entered: false,
-        cancelled: false,
+        over: None,
+        landing: None,
+        #[cfg(debug_assertions)]
+        probe_dir: None,
         hwnd,
         plan,
         desc,
@@ -951,7 +920,9 @@ pub fn drag_from_archive(
     let state = Arc::new(Mutex::new(new_archive_drag(hwnd, job, sel, temp_dest, pw)));
     let data: IDataObject =
         ArchiveData { state: state.clone(), cf_group: cf_file_group(), cf_contents: cf_file_contents(), hdrop: None }.into();
-    let r = unsafe { SHDoDragDrop(Some(HWND(hwnd as _)), &data, None, DROPEFFECT_COPY) };
+    let locked = state.lock().unwrap().locked;
+    let source: Option<IDropSource> = locked.then(|| LockedSource { state: state.clone(), effect: Default::default() }.into());
+    let r = unsafe { SHDoDragDrop(Some(HWND(hwnd as _)), &data, source.as_ref(), DROPEFFECT_COPY) };
     drop(data);
     (state, r.map(|e| e.0).map_err(|e| e.message()))
 }
@@ -1113,7 +1084,7 @@ pub fn probe_virtual(
     pw: DragPassword,
     out: &std::path::Path,
     reverse: bool,
-) -> (Option<Box<dyn Job>>, Option<String>, Result<Vec<PathBuf>, String>) {
+) -> (Option<Box<dyn Job>>, Result<Vec<PathBuf>, String>) {
     use std::io::Write;
     let state = Arc::new(Mutex::new(new_archive_drag(hwnd, job, sel, temp_dest, pw)));
     let (cg, cc) = (cf_file_group(), cf_file_contents());
@@ -1169,18 +1140,7 @@ pub fn probe_virtual(
         }
     })();
     drop(data);
-    let (job, entered) = probe_finish(&state);
-    (job, entered, result)
-}
-
-/// После проверки: вернуть архив и пароль, введённый при «броске».
-#[cfg(debug_assertions)]
-fn probe_finish(state: &Arc<Mutex<ArchiveDrag>>) -> (Option<Box<dyn Job>>, Option<String>) {
-    let mut st = state.lock().unwrap();
-    if st.cancelled {
-        eprintln!("drag: password cancelled");
-    }
-    (st.finish(), st.entered_password())
+    (state.lock().unwrap().finish(), result)
 }
 
 /// Проверка без мыши для файлов с диска: что объект данных оболочки отдаёт в CF_HDROP.
@@ -1224,15 +1184,14 @@ pub fn probe_hdrop(
     sel: Selection,
     temp_dest: PathBuf,
     pw: DragPassword,
-) -> (Option<Box<dyn Job>>, Option<String>, Result<Vec<PathBuf>, String>) {
+) -> (Option<Box<dyn Job>>, Result<Vec<PathBuf>, String>) {
     let state = Arc::new(Mutex::new(new_archive_drag(hwnd, job, sel, temp_dest, pw)));
     let data: IDataObject =
         ArchiveData { state: state.clone(), cf_group: cf_file_group(), cf_contents: cf_file_contents(), hdrop: Some(true) }.into();
     let r = read_hdrop(&data)
         .ok_or_else(|| state.lock().unwrap().error.clone().unwrap_or_else(|| t!("нет CF_HDROP", "no CF_HDROP").into()));
     drop(data);
-    let (job, entered) = probe_finish(&state);
-    (job, entered, r)
+    (state.lock().unwrap().finish(), r)
 }
 
 /// Проверка без мыши настоящим приёмником оболочки: «бросить» выбранное из архива в папку `dir`
@@ -1246,8 +1205,8 @@ pub fn probe_shell_drop(
     temp_dest: PathBuf,
     pw: DragPassword,
     dir: &std::path::Path,
-) -> (Option<Box<dyn Job>>, Option<String>, Result<String, String>) {
-    use windows::Win32::System::SystemServices::MK_LBUTTON;
+    explorer: bool,
+) -> (Option<Box<dyn Job>>, Option<Landing>, Result<String, String>) {
     use windows::Win32::UI::Shell::{BHID_SFUIObject, IShellItem, SHCreateItemFromParsingName};
     let state = Arc::new(Mutex::new(new_archive_drag(hwnd, job, sel, temp_dest, pw)));
     let data: IDataObject =
@@ -1258,15 +1217,32 @@ pub fn probe_shell_drop(
     let watcher = watch_foreign_dialogs(watch_stop.clone());
     let r = (|| -> Result<String, String> {
         unsafe {
-            let w = wide(dir.as_os_str());
-            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).map_err(|e| e.message())?;
-            let target: IDropTarget = item.BindToHandler(None, &BHID_SFUIObject).map_err(|e| e.message())?;
+            let target: IDropTarget = if explorer {
+                explorer_target(dir).map_err(|e| e.message())?
+            } else {
+                let w = wide(dir.as_os_str());
+                let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).map_err(|e| e.message())?;
+                item.BindToHandler(None, &BHID_SFUIObject).map_err(|e| e.message())?
+            };
             let pt = POINTL { x: 0, y: 0 };
             let mut effect = DROPEFFECT_COPY;
+            // Те же обращения к источнику и приёмнику, что делает DoDragDrop.
+            state.lock().unwrap().probe_dir = Some(dir.to_path_buf());
+            let locked = state.lock().unwrap().locked;
+            let source: Option<IDropSource> = locked.then(|| LockedSource { state: state.clone(), effect: Default::default() }.into());
             target.DragEnter(&data, MK_LBUTTON, pt, &mut effect).map_err(|e| e.message())?;
             let entered = effect.0;
             effect = DROPEFFECT_COPY;
             target.DragOver(MK_LBUTTON, pt, &mut effect).map_err(|e| e.message())?;
+            if let Some(s) = &source {
+                let feedback = s.GiveFeedback(effect);
+                let held = s.QueryContinueDrag(false, MK_LBUTTON);
+                let released = s.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0));
+                eprintln!("locked drag: feedback={:#x} held={:#x} released={:#x}", feedback.0, held.0, released.0);
+                target.DragLeave().map_err(|e| e.message())?;
+                let over = state.lock().unwrap().landing.as_ref().and_then(|l| l.name.clone());
+                return Ok(format!("enter={entered} password needed, over={over:?}"));
+            }
             effect = DROPEFFECT_COPY;
             let dropped = target.Drop(&data, MODIFIERKEYS_FLAGS(0), pt, &mut effect);
             eprintln!("shell drop: Drop -> {:?}", dropped.as_ref().map_err(|e| format!("{:#010x} {}", e.code().0, e.message())));
@@ -1294,11 +1270,38 @@ pub fn probe_shell_drop(
     drop(data);
     watch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = watcher.join();
-    let (job, entered) = probe_finish(&state);
-    (job, entered, r.map(|s| format!("{s} streamed_total={late}")))
+    let mut st = state.lock().unwrap();
+    (st.finish(), st.landing.take(), r.map(|s| format!("{s} streamed_total={late}")))
 }
 
-/// Следить за окнами-диалогами нашего процесса (кроме окна пароля): напечатать заголовок
+/// Приёмник «бросков» папки `dir`, живущий в процессе Проводника (через его рабочий стол):
+/// «бросок» в него проходит между процессами, как мышью, но без окон.
+#[cfg(debug_assertions)]
+unsafe fn explorer_target(dir: &std::path::Path) -> windows::core::Result<IDropTarget> {
+    use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, IServiceProvider};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::{
+        IFolderView, IShellBrowser, IShellFolder, IShellWindows, SID_STopLevelBrowser, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+    };
+    use windows::core::Interface;
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let mut hwnd = 0;
+        let empty = VARIANT::default();
+        let desktop = windows.FindWindowSW(&VARIANT::from(0i32), &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+        let browser: IShellBrowser = desktop.cast::<IServiceProvider>()?.QueryService(&SID_STopLevelBrowser)?;
+        let view = browser.QueryActiveShellView()?;
+        let root: IShellFolder = view.cast::<IFolderView>()?.GetFolder()?;
+        let w = wide(dir.as_os_str());
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None)?;
+        let folder = root.BindToObject::<_, IShellFolder>(pidl, None);
+        ILFree(Some(pidl));
+        folder?.CreateViewObject(view.GetWindow()?)
+    }
+}
+
+/// Следить за окнами-диалогами нашего процесса: напечатать заголовок
 /// и тексты и закрыть.
 #[cfg(debug_assertions)]
 fn watch_foreign_dialogs(stop: Arc<std::sync::atomic::AtomicBool>) -> JoinHandle<()> {
@@ -1342,9 +1345,6 @@ fn watch_foreign_dialogs(stop: Arc<std::sync::atomic::AtomicBool>) -> JoinHandle
             unsafe { EnumWindows(Some(each), &mut found as *mut _ as SLPARAM) };
             for h in found {
                 let title = unsafe { text(h) };
-                if title == super::askpass::title() {
-                    continue;
-                }
                 if seen.insert(h as usize) {
                     let mut texts: Vec<String> = Vec::new();
                     unsafe { EnumChildWindows(h, Some(child), &mut texts as *mut _ as SLPARAM) };

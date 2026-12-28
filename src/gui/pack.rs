@@ -6,13 +6,13 @@ use std::sync::mpsc::channel;
 use std::time::Instant;
 
 use easyzip::add::{AddOptions, AddReport, Existing, Level, add, can_create};
-use easyzip::{Ctx, EzError, Job, error_kind, human, journal, util};
+use easyzip::{Ctx, EzError, Job, Selection, error_kind, human, journal, util};
 use eframe::egui::{self, Key, Layout, RichText, vec2};
 
 use super::model::{Location, is_archive_name};
 use super::tabs::all_panes;
 use super::theme::{self, Btn, button};
-use super::{AMBER, App, GOOD, PasswordPrompt, RED, Retry, Task, TaskResult, file_name, info_row, settings};
+use super::{AMBER, App, GOOD, PasswordPrompt, RED, Retry, Task, TaskResult, Then, file_name, folder_name, info_row, settings};
 
 /// Что и куда добавить.
 #[derive(Clone)]
@@ -31,12 +31,18 @@ pub struct Added {
     result: anyhow::Result<AddReport>,
 }
 
-/// Вопрос о файлах, которые в архиве уже есть.
+/// Вопрос о файлах, которые уже есть в архиве или в папке назначения.
 pub struct ExistsPrompt {
     pub tab: u64,
     pub pane: usize,
-    pub req: AddRequest,
     pub names: Vec<String>,
+    pub what: Clash,
+}
+
+/// Что продолжить после ответа.
+pub enum Clash {
+    Add(AddRequest),
+    Extract { sel: Selection, dest: PathBuf },
 }
 
 /// Форматы в окне: расширение, название, чем хорош.
@@ -276,7 +282,7 @@ impl App {
                 match error_kind(&e) {
                     Some(EzError::Exists(names)) => {
                         let names = names.clone();
-                        self.exists.push(ExistsPrompt { tab, pane, req, names });
+                        self.exists.push(ExistsPrompt { tab, pane, names, what: Clash::Add(req) });
                     }
                     Some(k @ (EzError::NeedPassword | EzError::WrongPassword)) => {
                         let wrong = matches!(k, EzError::WrongPassword);
@@ -285,6 +291,7 @@ impl App {
                             pane,
                             title: tf!("Пароль для «{name}»", "Password for “{name}”"),
                             wrong,
+                            note: None,
                             text: String::new(),
                             retry: Retry::Add(req),
                         });
@@ -374,11 +381,23 @@ impl App {
         if self.exists.is_empty() {
             return;
         }
-        let ExistsPrompt { tab, pane, mut req, .. } = self.exists.remove(0);
-        if answer != Existing::Ask {
-            req.opts.existing = answer;
-            self.in_tab(tab, |app| app.in_pane(pane, |app| app.start_add(req, ctx)));
+        let ExistsPrompt { tab, pane, names, what } = self.exists.remove(0);
+        if answer == Existing::Ask {
+            return;
         }
+        let go = |app: &mut App| match what {
+            Clash::Add(mut req) => {
+                req.opts.existing = answer;
+                app.start_add(req, ctx);
+            }
+            Clash::Extract { mut sel, dest } => {
+                if answer == Existing::Skip {
+                    sel.skip = names.into_iter().collect();
+                }
+                app.extract(sel, dest.clone(), Then::Report(dest), ctx);
+            }
+        };
+        self.in_tab(tab, |app| app.in_pane(pane, go));
     }
 
     pub(super) fn submit_pack(&mut self, ctx: &egui::Context) {
@@ -399,7 +418,10 @@ impl App {
                 let title = tf!(
                     "В «{}» уже есть {}",
                     "“{}” already has {}",
-                    file_name(&p.req.archive),
+                    match &p.what {
+                        Clash::Add(req) => file_name(&req.archive),
+                        Clash::Extract { dest, .. } => folder_name(dest),
+                    },
                     if n == 1 {
                         t!("такой файл", "this file").into()
                     } else {

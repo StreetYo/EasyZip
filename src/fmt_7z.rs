@@ -156,6 +156,7 @@ pub fn analyze(path: &Path, settings: &Settings, _ctx: &Ctx) -> Result<Box<dyn J
     let solid = archive.blocks.len() < archive.files.iter().filter(|f| f.has_stream).count();
     let mut a = Analysis {
         archive: path.to_path_buf(),
+        solid,
         parts: vec![path.to_path_buf()],
         format: format!(
             "7z{}, {}",

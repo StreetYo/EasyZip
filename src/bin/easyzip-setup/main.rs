@@ -185,10 +185,8 @@ fn main() -> ExitCode {
                 .with_inner_size([640.0, 500.0])
                 .with_resizable(false)
                 .with_maximize_button(false)
-                .with_icon({
-                    let (w, h, rgba) = ui::icon_rgba();
-                    egui::IconData { rgba, width: w as u32, height: h as u32 }
-                }),
+                // Свой значок окну даёт SetupApp::new; здесь — чтобы не появился значок egui.
+                .with_icon(egui::IconData::default()),
             centered: true,
             ..Default::default()
         };
