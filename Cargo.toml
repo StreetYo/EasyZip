@@ -1,6 +1,6 @@
 [package]
 name = "easyzip"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 description = "Файловый менеджер, который открывает архивы как папки и распаковывает их без лишнего места"
 license = "MIT"

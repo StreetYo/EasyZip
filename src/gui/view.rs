@@ -1761,7 +1761,8 @@ pub(super) fn run_test_script(app: &mut App, ctx: &egui::Context) {
             let hwnd = app.hwnd;
             let job = app.pm().session.as_mut().unwrap().job.take().unwrap();
             let dir = std::path::Path::new(arg);
-            let (job, landing, r) = super::dnd::probe_shell_drop(hwnd, job, sel.clone(), dest, pw, dir, cmd == "probe_explorer");
+            let (job, landing, folder, r) =
+                super::dnd::probe_shell_drop(hwnd, job, sel.clone(), dest, pw, dir, cmd == "probe_explorer");
             app.pm().session.as_mut().unwrap().job = job;
             match r {
                 Ok(s) => eprintln!("shell drop: {s}"),
@@ -1769,6 +1770,8 @@ pub(super) fn run_test_script(app: &mut App, ctx: &egui::Context) {
             }
             if let Some(l) = landing {
                 app.drop_locked(sel, l);
+            } else if let Some(dir) = folder {
+                app.drop_own(sel, dir, ctx);
             }
         }
         // Куда распаковал бы EasyZip: «landing:окно|имя из подсказки Проводника».

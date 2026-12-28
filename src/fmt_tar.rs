@@ -297,6 +297,7 @@ impl TarJob {
         let mut order: Vec<usize> = last.into_values().collect();
         // Сначала большие файлы: иначе в конце все ждали бы один поток. Мелкие — как в архиве.
         order.sort_by_key(|&i| (std::cmp::Reverse(picked[i].0.s >> 23), i));
+        ctx.plan_disk(&self.path, dest);
         let threads = workers::count(&self.path, dest);
         workers::each(
             threads,

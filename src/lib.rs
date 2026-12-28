@@ -34,7 +34,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
@@ -271,6 +271,8 @@ pub struct Ctx {
     pub progress: Arc<Progress>,
     /// Соседний поток наткнулся на ошибку — продолжать незачем.
     stop: Arc<AtomicBool>,
+    /// Архив и папка на одном медленном диске: сколько байт читать, прежде чем писать (0 — неважно).
+    portion: Arc<AtomicUsize>,
 }
 
 impl Ctx {
@@ -286,6 +288,12 @@ impl Ctx {
     }
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+    /// Архив `from` распаковывается в `to`. Если это один жёсткий диск, читать и писать лучше по
+    /// очереди большими порциями: иначе время уходит на метания головки между ними.
+    pub(crate) fn plan_disk(&self, from: &Path, to: &Path) {
+        let one = space::same_volume(from, to) && space::is_local(to) && !space::random_access_is_cheap(to);
+        self.portion.store(if one { util::PORTION } else { 0 }, Ordering::Relaxed);
     }
     pub fn check(&self) -> Result<()> {
         if self.cancelled() {

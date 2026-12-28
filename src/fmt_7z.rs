@@ -362,6 +362,7 @@ fn decode_block<R: Read + Seek>(
 /// если один — несколько потоков пишут мелкие файлы, пока он распаковывается.
 fn decode_blocks(job: &SevenZJob, blocks: &[usize], pw: &Password, t: &Targets, dest: &Path, ctx: &Ctx) -> Result<()> {
     let af = ArchiveFile::open(&job.path, false, job.tail_start, job.tail.clone())?;
+    ctx.plan_disk(&job.path, dest);
     let threads = workers::count(&job.path, dest);
     // Словарь распаковщика не больше самого блока (и практически никогда — гигабайта).
     let biggest = blocks.iter().map(|&b| job.archive.blocks[b].get_unpack_size()).max().unwrap_or(0);

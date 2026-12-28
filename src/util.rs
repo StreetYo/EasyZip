@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
@@ -223,6 +224,10 @@ pub fn write_small(data: &[u8], dest: &Path, mtime: Option<SystemTime>) -> Resul
     }
 }
 
+/// Первая порция чтения-записи по очереди (см. [`Ctx::plan_disk`]) и наибольшая.
+pub const PORTION: usize = 16 << 20;
+const MAX_PORTION: usize = 64 << 20;
+
 /// Записывает поток в файл через временный `<имя>.easyzip-part`.
 /// `durable` — сбросить данные на диск до переименования (обязательно перед освобождением
 /// места в архиве).
@@ -245,17 +250,37 @@ pub fn write_file(src: &mut dyn Read, dest: &Path, mtime: Option<SystemTime>, du
     let part = part_path(dest);
     let result = (|| -> Result<u64> {
         let mut f = File::create(&part).with_context(|| tf!("не удалось создать {}", "could not create {}", part.display()))?;
-        let mut buf = vec![0u8; COPY_BUF];
+        let mut buf = Vec::new();
         let mut total = 0u64;
         loop {
-            ctx.check()?;
-            let n = match src.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            };
+            let portion = ctx.portion.load(Ordering::Relaxed);
+            buf.resize(portion.max(COPY_BUF), 0u8);
+            let started = Instant::now();
+            let mut n = 0;
+            while n < buf.len() {
+                ctx.check()?;
+                let end = buf.len().min(n + COPY_BUF);
+                match src.read(&mut buf[n..end]) {
+                    Ok(0) => break,
+                    Ok(k) => n += k,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+                if portion == 0 {
+                    break;
+                }
+            }
+            if n == 0 {
+                break;
+            }
             f.write_all(&buf[..n])?;
+            if portion > 0 && n >= PORTION {
+                // Дождаться записи: иначе она шла бы одновременно со следующим чтением.
+                f.sync_data()?;
+                if n == portion && started.elapsed() < Duration::from_secs(1) {
+                    ctx.portion.store((portion * 2).min(MAX_PORTION), Ordering::Relaxed);
+                }
+            }
             total += n as u64;
             ctx.progress.add(n as u64);
         }

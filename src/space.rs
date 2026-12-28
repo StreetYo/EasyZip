@@ -36,6 +36,7 @@ mod imp {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
     /// Из WinBase.h.
+    const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
 
     const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x40;
@@ -77,6 +78,11 @@ mod imp {
     /// Диск, которому всё равно, в каком порядке читать и писать (SSD). Жёсткие диски, флешки, сеть и
     /// всё, о чём Windows не говорит точно, — нет.
     pub fn random_access_is_cheap(path: &Path) -> bool {
+        // Проверки распаковки на жёстком диске там, где его нет.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("EASYZIP_TEST_SLOW_DISK").is_some() {
+            return false;
+        }
         let Some(root) = volume_root(path) else { return false };
         let wroot = wide(Path::new(&root));
         if unsafe { GetDriveTypeW(wroot.as_ptr()) } != DRIVE_FIXED || !root.ends_with(":\\") {
@@ -105,6 +111,12 @@ mod imp {
             )
         };
         ok != 0 && ret as usize >= std::mem::size_of_val(&answer) && answer.IncursSeekPenalty == 0
+    }
+
+    /// Диск этого компьютера, а не сетевая папка.
+    pub fn is_local(path: &Path) -> bool {
+        let Some(root) = volume_root(path) else { return false };
+        matches!(unsafe { GetDriveTypeW(wide(Path::new(&root)).as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE)
     }
 
     /// Свободная оперативная память.
@@ -194,6 +206,9 @@ mod imp {
     pub fn random_access_is_cheap(_path: &Path) -> bool {
         true
     }
+    pub fn is_local(_path: &Path) -> bool {
+        true
+    }
     pub fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, t!("разреженные файлы не поддерживаются", "sparse files are not supported")))
     }
@@ -209,7 +224,7 @@ mod imp {
 }
 
 pub use imp::{
-    allocated_size, ansi_bytes, free_memory, free_space, oem_codepage, punch_hole, random_access_is_cheap, supports_sparse,
+    allocated_size, ansi_bytes, free_memory, free_space, is_local, oem_codepage, punch_hole, random_access_is_cheap, supports_sparse,
     volume_root,
 };
 

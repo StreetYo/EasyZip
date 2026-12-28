@@ -288,6 +288,7 @@ impl ZipJob {
         let af = ArchiveFile::open(&self.archive, true, self.tail_start, self.tail.clone())?;
         let mut za = ZipArchive::new(af.reader()).map_err(zip_err)?;
         fs::create_dir_all(&self.a.dest)?;
+        ctx.plan_disk(&self.archive, &self.a.dest);
         for e in self.entries.iter_mut().filter(|e| !e.done) {
             ctx.check()?;
             extract_entry(&mut za, e, o.password.as_deref(), true, ctx)?;
@@ -329,6 +330,7 @@ impl ZipJob {
         order.sort_by_key(|&i| (std::cmp::Reverse(picked[i].0.size >> 23), i));
         let af = ArchiveFile::open(&self.archive, false, self.tail_start, self.tail.clone())?;
         let za = ZipArchive::new(af.reader()).map_err(zip_err)?;
+        ctx.plan_disk(&self.archive, dest);
         let threads = workers::count(&self.archive, dest);
         workers::each(
             threads,

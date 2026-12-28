@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use easyzip::{Ctx, Job, Selection, StreamItem, StreamSink, journal};
 use eframe::egui;
 
-use super::landing::Landing;
+use super::landing::{Landing, Place};
 use windows::Win32::Foundation::{
     DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, DV_E_LINDEX, E_FAIL,
     E_NOTIMPL, FILETIME, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, POINTL, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
@@ -288,6 +288,8 @@ pub struct ArchiveDrag {
     over: Option<String>,
     /// Кнопку отпустили, а файлы ещё закрыты паролем: где это было.
     pub landing: Option<Landing>,
+    /// Кнопку отпустили над папкой Проводника: туда распакует сам EasyZip.
+    pub folder: Option<PathBuf>,
     /// Проверки без мыши: куда «бросают», где бы ни был настоящий курсор.
     #[cfg(debug_assertions)]
     probe_dir: Option<PathBuf>,
@@ -295,6 +297,8 @@ pub struct ArchiveDrag {
     plan: Vec<StreamItem>,
     /// Список виртуальных файлов для Проводника (с папками-родителями).
     desc: Vec<Desc>,
+    /// Сколько файлов в этот список не попало: их имена длиннее, чем он допускает.
+    left_out: u64,
     rx: Option<Receiver<Msg>>,
     worker: Option<JoinHandle<Box<dyn Job>>>,
     cancel: Option<Ctx>,
@@ -351,6 +355,11 @@ impl ArchiveDrag {
         self.current = None;
         self.buf.clear();
         self.buf_pos = 0;
+    }
+
+    /// Сколько файлов получатель не получил, хотя принял остальные.
+    pub fn left_out(&self) -> u64 {
+        if self.streamed > 0 && self.hdrop_files.is_none() { self.left_out } else { 0 }
     }
 
     /// Понадобилась ли временная папка (файлы просила программа без поддержки потока).
@@ -543,13 +552,16 @@ struct Desc {
 }
 
 /// Список для Проводника: каждой папке предшествуют её родители (в архиве их может не быть),
-/// пути длиннее 259 знаков пропускаются — Проводник их не примет.
-fn build_desc(plan: &[StreamItem]) -> Vec<Desc> {
+/// пути длиннее 259 знаков пропускаются — Проводник их не примет. Второе число — сколько
+/// пропущено файлов.
+fn build_desc(plan: &[StreamItem]) -> (Vec<Desc>, u64) {
     let mut out: Vec<Desc> = Vec::new();
+    let mut left_out = 0;
     let mut dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (i, it) in plan.iter().enumerate() {
         let name = descriptor_name(&it.rel);
         if name.is_empty() || name.encode_utf16().count() >= 260 {
+            left_out += u64::from(!it.is_dir);
             continue;
         }
         let parts: Vec<&str> = name.split('\\').collect();
@@ -571,7 +583,7 @@ fn build_desc(plan: &[StreamItem]) -> Vec<Desc> {
         }
         out.push(Desc { name, is_dir: it.is_dir, size: it.size, mtime: it.mtime, plan: Some(i) });
     }
-    out
+    (out, left_out)
 }
 
 #[implement(IDataObject)]
@@ -704,18 +716,22 @@ impl IDataObject_Impl for ArchiveData_Impl {
     }
 }
 
-/// Источник перетаскивания для файлов, закрытых паролем. Когда кнопку отпускают, он завершает
-/// перетаскивание, не отдавая файлов, и запоминает место: пароль EasyZip спросит в своём окне и
-/// распакует туда сам. Получатель при этом ничего не ждёт.
+/// Источник перетаскивания из архива. Когда кнопку отпускают над папкой Проводника, он завершает
+/// перетаскивание, не отдавая файлов, и запоминает папку: туда распакует сам EasyZip. Проводник
+/// забирал бы файлы по одному мелкими порциями (на жёстком диске — в разы медленнее) и бросал бы
+/// всё на первом же пути длиннее 259 знаков. Остальные получатели (другие программы, места без
+/// обычной папки) берут файлы сами.
+///
+/// Файлы, закрытые паролем, не отдаются никому: сначала EasyZip спросит пароль в своём окне.
 #[implement(IDropSource)]
-struct LockedSource {
+struct ArchiveSource {
     state: Arc<Mutex<ArchiveDrag>>,
     /// Что получатель под курсором согласен сделать.
     effect: std::sync::atomic::AtomicU32,
 }
 
 #[allow(non_snake_case)]
-impl IDropSource_Impl for LockedSource_Impl {
+impl IDropSource_Impl for ArchiveSource_Impl {
     fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
         if fescapepressed.as_bool() {
             return DRAGDROP_S_CANCEL;
@@ -723,23 +739,57 @@ impl IDropSource_Impl for LockedSource_Impl {
         if grfkeystate.0 & MK_LBUTTON.0 != 0 {
             return S_OK;
         }
-        let mut st = self.state.lock().unwrap();
-        let landing = Landing::here(st.over.clone());
-        #[cfg(debug_assertions)]
-        let landing = Landing { fixed: st.probe_dir.clone(), ..landing };
+        let accepted = self.effect.load(std::sync::atomic::Ordering::Relaxed) != DROPEFFECT_NONE.0;
+        let (landing, locked) = {
+            let st = self.state.lock().unwrap();
+            let landing = Landing::here(st.over.clone());
+            #[cfg(debug_assertions)]
+            let landing = Landing { fixed: st.probe_dir.clone(), ..landing };
+            (landing, st.locked)
+        };
         if landing.ours() {
             return DRAGDROP_S_DROP; // соседняя панель: извлечением занимается само окно
         }
-        if self.effect.load(std::sync::atomic::Ordering::Relaxed) != DROPEFFECT_NONE.0 {
-            st.landing = Some(landing);
+        if locked {
+            if accepted {
+                self.state.lock().unwrap().landing = Some(landing);
+            }
+            // Определение папки посреди настоящего перетаскивания: «окно|имя из подсказки».
+            #[cfg(debug_assertions)]
+            if let Ok(v) = std::env::var("EASYZIP_TEST_LANDING") {
+                let (window, name) = v.split_once('|').unwrap();
+                let started = Instant::now();
+                let place = super::landing::probe(window.parse().unwrap(), name);
+                eprintln!("landing inside the drag: {place:?} in {} ms", started.elapsed().as_millis());
+            }
+            return DRAGDROP_S_CANCEL;
         }
-        DRAGDROP_S_CANCEL
+        // Состояние здесь не заперто: пока Проводник отвечает, он может обращаться к данным.
+        match accepted.then(|| landing.place()) {
+            Some(Place::Folder(dir)) if can_add_files(&dir) => {
+                self.state.lock().unwrap().folder = Some(dir);
+                DRAGDROP_S_CANCEL
+            }
+            _ => DRAGDROP_S_DROP,
+        }
     }
 
     fn GiveFeedback(&self, dweffect: DROPEFFECT) -> HRESULT {
         self.effect.store(dweffect.0, std::sync::atomic::Ordering::Relaxed);
         DRAGDROP_S_USEDEFAULTCURSORS
     }
+}
+
+/// Можно ли создавать в папке файлы и папки с нынешними правами. Если нет (например, Program
+/// Files), файлы пусть кладёт Проводник: он умеет спросить права администратора.
+fn can_add_files(dir: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS};
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .is_ok()
 }
 
 /// Поток одного файла из архива для Проводника.
@@ -881,7 +931,7 @@ impl IStream_Impl for ArchiveStream_Impl {
 
 fn new_archive_drag(hwnd: isize, job: Box<dyn Job>, sel: Selection, temp_dest: PathBuf, pw: DragPassword) -> ArchiveDrag {
     let plan = job.stream_plan(&sel);
-    let desc = build_desc(&plan);
+    let (desc, left_out) = build_desc(&plan);
     ArchiveDrag {
         job: Some(job),
         sel,
@@ -889,11 +939,13 @@ fn new_archive_drag(hwnd: isize, job: Box<dyn Job>, sel: Selection, temp_dest: P
         password: pw.known,
         over: None,
         landing: None,
+        folder: None,
         #[cfg(debug_assertions)]
         probe_dir: None,
         hwnd,
         plan,
         desc,
+        left_out,
         rx: None,
         worker: None,
         cancel: None,
@@ -920,9 +972,8 @@ pub fn drag_from_archive(
     let state = Arc::new(Mutex::new(new_archive_drag(hwnd, job, sel, temp_dest, pw)));
     let data: IDataObject =
         ArchiveData { state: state.clone(), cf_group: cf_file_group(), cf_contents: cf_file_contents(), hdrop: None }.into();
-    let locked = state.lock().unwrap().locked;
-    let source: Option<IDropSource> = locked.then(|| LockedSource { state: state.clone(), effect: Default::default() }.into());
-    let r = unsafe { SHDoDragDrop(Some(HWND(hwnd as _)), &data, source.as_ref(), DROPEFFECT_COPY) };
+    let source: IDropSource = ArchiveSource { state: state.clone(), effect: Default::default() }.into();
+    let r = unsafe { SHDoDragDrop(Some(HWND(hwnd as _)), &data, &source, DROPEFFECT_COPY) };
     drop(data);
     (state, r.map(|e| e.0).map_err(|e| e.message()))
 }
@@ -1206,7 +1257,7 @@ pub fn probe_shell_drop(
     pw: DragPassword,
     dir: &std::path::Path,
     explorer: bool,
-) -> (Option<Box<dyn Job>>, Option<Landing>, Result<String, String>) {
+) -> (Option<Box<dyn Job>>, Option<Landing>, Option<PathBuf>, Result<String, String>) {
     use windows::Win32::UI::Shell::{BHID_SFUIObject, IShellItem, SHCreateItemFromParsingName};
     let state = Arc::new(Mutex::new(new_archive_drag(hwnd, job, sel, temp_dest, pw)));
     let data: IDataObject =
@@ -1229,7 +1280,9 @@ pub fn probe_shell_drop(
             // Те же обращения к источнику и приёмнику, что делает DoDragDrop.
             state.lock().unwrap().probe_dir = Some(dir.to_path_buf());
             let locked = state.lock().unwrap().locked;
-            let source: Option<IDropSource> = locked.then(|| LockedSource { state: state.clone(), effect: Default::default() }.into());
+            // `probe_shell` проверяет получателя, который берёт файлы сам.
+            let source: Option<IDropSource> =
+                (locked || explorer).then(|| ArchiveSource { state: state.clone(), effect: Default::default() }.into());
             target.DragEnter(&data, MK_LBUTTON, pt, &mut effect).map_err(|e| e.message())?;
             let entered = effect.0;
             effect = DROPEFFECT_COPY;
@@ -1238,10 +1291,11 @@ pub fn probe_shell_drop(
                 let feedback = s.GiveFeedback(effect);
                 let held = s.QueryContinueDrag(false, MK_LBUTTON);
                 let released = s.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0));
-                eprintln!("locked drag: feedback={:#x} held={:#x} released={:#x}", feedback.0, held.0, released.0);
+                let kind = if locked { "locked" } else { "own" };
+                eprintln!("{kind} drag: feedback={:#x} held={:#x} released={:#x}", feedback.0, held.0, released.0);
                 target.DragLeave().map_err(|e| e.message())?;
                 let over = state.lock().unwrap().landing.as_ref().and_then(|l| l.name.clone());
-                return Ok(format!("enter={entered} password needed, over={over:?}"));
+                return Ok(format!("enter={entered} password needed={locked}, over={over:?}"));
             }
             effect = DROPEFFECT_COPY;
             let dropped = target.Drop(&data, MODIFIERKEYS_FLAGS(0), pt, &mut effect);
@@ -1271,7 +1325,8 @@ pub fn probe_shell_drop(
     watch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = watcher.join();
     let mut st = state.lock().unwrap();
-    (st.finish(), st.landing.take(), r.map(|s| format!("{s} streamed_total={late}")))
+    let left_out = st.left_out();
+    (st.finish(), st.landing.take(), st.folder.take(), r.map(|s| format!("{s} streamed_total={late} left_out={left_out}")))
 }
 
 /// Приёмник «бросков» папки `dir`, живущий в процессе Проводника (через его рабочий стол):

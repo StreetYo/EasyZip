@@ -776,6 +776,20 @@ impl App {
             );
             return;
         };
+        // Проводник о нехватке места предупреждает сразу — не узнавать же о ней через час работы.
+        let need: u64 = job.stream_plan(&sel).iter().map(|i| i.size).sum();
+        let free = easyzip::space::free_space(&dest);
+        if matches!(then, Then::Report(_)) && free > 0 && need > free {
+            session.job = Some(job);
+            let text = tf!(
+                "Не хватает места: нужно {}, свободно {}",
+                "Not enough space: {} needed, {} free",
+                easyzip::human(need),
+                easyzip::human(free)
+            );
+            journal::info(format!("{text} ({})", dest.display()));
+            return self.toast(RED, text, None);
+        }
         let password = session.password.clone();
         journal::info(tf!(
             "Извлекаю из {}: {} → {}",
@@ -1394,7 +1408,7 @@ impl App {
         }
         self.active = pane;
         self.sync_drop_shared(ctx);
-        let mut locked = None;
+        let (mut locked, mut own) = (None, None);
         let result = match self.p().loc.clone() {
             Location::Folder(_) => {
                 let paths = self.p().selected_paths();
@@ -1431,15 +1445,17 @@ impl App {
                 self.drop_shared.lock().unwrap().internal = Some((pane, true));
                 let (state, r) = dnd::drag_from_archive(self.hwnd, job, sel.clone(), dest.clone(), pw);
                 self.drop_shared.lock().unwrap().internal = None;
-                let (job, error, used, streamed, landing) = {
+                let (job, error, used, streamed, left_out, landing, folder) = {
                     let mut st = state.lock().unwrap();
-                    (st.finish(), st.error.take(), st.temp_used(), st.streamed, st.landing.take())
+                    let left_out = st.left_out();
+                    (st.finish(), st.error.take(), st.temp_used(), st.streamed, left_out, st.landing.take(), st.folder.take())
                 };
                 journal::info(tf!(
                     "Перетаскивание закончено: {}, передано {}{}",
                     "Drag finished: {}, transferred {}{}",
                     match &r {
                         _ if landing.is_some() => t!("нужен пароль", "a password is needed").to_string(),
+                        _ if folder.is_some() => t!("распакует EasyZip", "EasyZip will unpack").to_string(),
                         Ok(0) => t!("отменено или не принято", "cancelled or not accepted").to_string(),
                         Ok(1) => t!("скопировано", "copied").to_string(),
                         Ok(2) => t!("перемещено", "moved").to_string(),
@@ -1449,13 +1465,39 @@ impl App {
                     easyzip::human(streamed),
                     if used { t!(", через временную папку", ", via a temporary folder") } else { "" }
                 ));
+                if left_out > 0 {
+                    journal::info(tf!(
+                        "Не переданы файлы со слишком длинными именами: {left_out}",
+                        "Files with too long names were not transferred: {left_out}"
+                    ));
+                }
                 if let Some(s) = self.panes[pane].session.as_mut() {
                     s.job = job;
                 }
                 self.after_archive_drag(&dest, used, *r.as_ref().unwrap_or(&0));
                 if let Some(e) = error {
                     self.toast(RED, tf!("Не удалось извлечь: {e}", "Could not extract: {e}"), None);
+                } else if left_out > 0 {
+                    self.toast(
+                        AMBER,
+                        tf!(
+                            "Не скопировано из-за длинных имён: {left_out}. Возьмите эти файлы через «Извлечь в…»",
+                            "Not copied because of long names: {left_out}. Use “Extract to…” for these files"
+                        ),
+                        None,
+                    );
+                } else if r == Ok(0) && streamed > 0 {
+                    self.toast(
+                        AMBER,
+                        tf!(
+                            "Копирование прервано, передано только {}",
+                            "Copying was interrupted, only {} transferred",
+                            easyzip::human(streamed)
+                        ),
+                        None,
+                    );
                 }
+                own = folder.map(|dir| (sel.clone(), dir));
                 locked = landing.map(|l| (sel, l));
                 r.map(|_| ())
             }
@@ -1469,6 +1511,9 @@ impl App {
         if let Some((sel, landing)) = locked {
             self.drop_locked(sel, landing);
         }
+        if let Some((sel, dir)) = own {
+            self.drop_own(sel, dir, ctx);
+        }
         // Кнопку мыши отпустили внутри цикла перетаскивания Windows — egui об этом не узнал.
         ctx.input_mut(|i| i.pointer = Default::default());
         ctx.request_repaint();
@@ -1481,6 +1526,16 @@ impl App {
         let rows = p.selection();
         let needed = if rows.is_empty() { p.rows.iter().any(|r| r.encrypted) } else { rows.iter().any(|r| r.encrypted) };
         dnd::DragPassword { known: p.session.as_ref().and_then(|s| s.password.clone()), needed }
+    }
+
+    /// Файлы из архива бросили в папку Проводника — распаковать их туда самим.
+    fn drop_own(&mut self, sel: Selection, dir: PathBuf, ctx: &egui::Context) {
+        let asked = self.exists.len();
+        self.extract_to(sel, dir, ctx);
+        if self.exists.len() > asked {
+            // Вопрос о замене файлов не должен остаться под окном Проводника.
+            self.front_until = Some(Instant::now() + Duration::from_millis(1500));
+        }
     }
 
     /// Файлы под паролем бросили в другую программу. Она уже отпущена и ничего не ждёт: спросить

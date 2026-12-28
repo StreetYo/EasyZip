@@ -66,7 +66,7 @@ Without a window (for scripts and AI agents): `EasyZip-Setup-<version>.exe /S` i
 removes. Options: `--dir FOLDER`, `--no-desktop`, `--no-start-menu`, `--no-default`, `--no-path`; the full list is
 in `/?`. Exit codes: 0: done, 1: error, 2: wrong options, 3: EasyZip is running, 4: not installed, 5: a newer version
 is installed (use `--allow-downgrade` to go back). PowerShell does not wait for programs with a window, so use
-`Start-Process .\EasyZip-Setup-0.4.3.exe -ArgumentList '/S' -Wait`.
+`Start-Process .\EasyZip-Setup-0.4.4.exe -ArgumentList '/S' -Wait`.
 
 ## The file manager
 
@@ -100,9 +100,12 @@ It works like File Explorer and 7-Zip File Manager at once:
 - **Files that are already there**: when you extract into a folder that already has files with the same names, EasyZip asks
   whether to replace them, skip them or cancel.
 
-Dragging from an archive to File Explorer goes **as a stream**: EasyZip hands over “virtual” files, as mail programs do
-with attachments, and File Explorer writes the data straight to the folder where you dropped them, without a temporary
-folder. The archive does not change. Programs that do not understand virtual files (browsers, messengers) get an ordinary
+When you drop files from an archive into a File Explorer folder or onto the desktop, EasyZip **unpacks them there
+itself**, without a temporary folder; the progress is shown at the bottom of its window. The archive does not change.
+
+If the folder cannot be determined (the folder tree, a shortcut, a phone) or needs administrator rights, File Explorer
+takes the files itself: EasyZip hands them over as “virtual” files, and a Windows dialog shows the progress. This is
+slower, especially on a hard disk. Programs that do not understand virtual files (browsers, messengers) get an ordinary
 list of files, which are first extracted to a temporary folder on the system drive.
 
 If the files are encrypted and you have not entered the password yet, EasyZip asks for it right after you drop them, in its
@@ -219,7 +222,9 @@ RAR. The whole stream is checked first (checksums), so a damaged archive will no
 - **Compressed streams**: holes are punched in the part of the archive that has been read, with a small delay.
 - **Speed**: when the archive is kept (normal unpacking, “Extract”), several files are unpacked at once: files in ZIP, TAR
   and RAR5, blocks in 7z. Solid RAR and old RAR4 archives are read one file at a time. On hard disks, flash drives and
-  network folders EasyZip also works one file at a time, because jumping between files would only slow them down.
+  network folders EasyZip also works one file at a time, because jumping between files would only slow them down. If the
+  archive and the folder are on the same hard disk, large files in ZIP, TAR and 7z are read and written in turns, in
+  portions of up to 64 MB.
 - **Adding**: in ZIP, 7z and TAR only the “tail” of the archive is overwritten, that is, the directory or the closing
   zeros. The old tail is saved to `<archive>.easyzip-undo` first; the finished archive is read again, and only then is
   that file deleted. When an archive is written anew, it replaces the old one at the very end. Old 7z blocks and ZIP
@@ -252,7 +257,7 @@ For installed copies to see the new version, create a GitHub release tagged `v<v
 the same name:
 
 ```powershell
-gh release create v0.4.3 dist\EasyZip-Setup-0.4.3.exe --title "EasyZip 0.4.3" --notes "What is new"
+gh release create v0.4.4 dist\EasyZip-Setup-0.4.4.exe --title "EasyZip 0.4.4" --notes "What is new"
 ```
 
 The texts are stored in the code in pairs: `t!("Открыть", "Open")`, or `tf!(…)` with substitutions (see `src/lang.rs`).
@@ -275,9 +280,9 @@ without writing it to the disk (for dragging as a stream).
   that is already being unpacked in place.
 - When files in a ZIP or TAR are replaced and there is no room for a second copy, the new versions are written to the end
   while the old ones stay inside and take up space, although they are no longer visible.
-- Files from an archive whose path is longer than 259 characters (inside the selection) cannot be dragged to File
-  Explorer and are skipped; use “Extract to…” from the right-click menu.
-- While File Explorer copies files dragged from an archive, the EasyZip window is busy (as in 7-Zip).
+- When File Explorer itself takes the files dragged from an archive (see “Dragging”), files with paths longer than 259
+  characters are not copied or stop the copying. EasyZip tells you about it; use “Extract to…” from the right-click menu.
+  The EasyZip window is busy during such copying (as in 7-Zip).
 - The program has not been tested on Windows 10.
 
 ## Licenses
